@@ -316,8 +316,12 @@ if args.enable_dynamic_vram or (enables_dynamic_vram() and dynamic_vram_supporte
                 comfy_aimdo.control.set_log_info()
 
             comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
-            comfy.memory_management.aimdo_enabled = True
-            logging.info("DynamicVRAM support detected and enabled")
+            if os.environ.get("MOSS_DISABLE_AIMDO"):
+                comfy.memory_management.aimdo_enabled = False
+                logging.info("DynamicVRAM disabled by MOSS_DISABLE_AIMDO (CUDA-graph experiment)")
+            else:
+                comfy.memory_management.aimdo_enabled = True
+                logging.info("DynamicVRAM support detected and enabled")
         else:
             logging.warning("No working comfy-aimdo install detected. DynamicVRAM support disabled. Falling back to legacy ModelPatcher. VRAM estimates may be unreliable especially on Windows")
 

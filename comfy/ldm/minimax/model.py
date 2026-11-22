@@ -27,6 +27,7 @@ import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
+from comfy.block_stream import block_sequence
 from comfy.ldm.modules.attention import ComfyAttention, AttentionTensorContainer, optimized_attention
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
@@ -505,6 +506,8 @@ class PackedLayout:
 
 
 class MiniMaxH3Model(nn.Module):
+    streamed_block_container = "blocks"
+
     def __init__(self, hidden_size=5376, num_layers=50, token_refiner_num_layers=2,
                  num_attention_heads=56, attention_head_dim=128, ffn_hidden_size=14336,
                  latents_dim=24, audio_latents_dim=32, patch_size=(1, 2, 2), text_dim=5120,
@@ -653,21 +656,19 @@ class MiniMaxH3Model(nn.Module):
 
         patches_replace = transformer_options.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
-        for i, block in enumerate(self.blocks):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
-            transformer_options["block_index"] = i
-            if ("double_block", i) in blocks_replace:
-                def block_wrap(args):
-                    return {"img": block(args["img"], args["t_emb"], args["mod_segments"], args["rope_freqs"],
-                                         transformer_options=args["transformer_options"], attention=args.get("attention"))}
-                h = blocks_replace[("double_block", i)](
-                    {"img": h, "t_emb": t_emb, "mod_segments": mod_segments, "rope_freqs": rope_freqs,
-                     "layout": layout, "transformer_options": transformer_options},
-                    {"original_block": block_wrap})["img"]
-            else:
-                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        with block_sequence(self.blocks, device, transformer_options, malloc_scope="block") as sequence:
+            for i, block in sequence:
+                transformer_options["block_index"] = i
+                if ("double_block", i) in blocks_replace:
+                    def block_wrap(args):
+                        return {"img": block(args["img"], args["t_emb"], args["mod_segments"], args["rope_freqs"],
+                                             transformer_options=args["transformer_options"], attention=args.get("attention"))}
+                    h = blocks_replace[("double_block", i)](
+                        {"img": h, "t_emb": t_emb, "mod_segments": mod_segments, "rope_freqs": rope_freqs,
+                         "layout": layout, "transformer_options": transformer_options},
+                        {"original_block": block_wrap})["img"]
+                else:
+                    h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
         return h
 
     def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, denoise_mask=None, audio_denoise_mask=None, **kwargs):
@@ -683,7 +684,7 @@ class MiniMaxH3Model(nn.Module):
             carry = (sigma_a / sigma_v).to(audio_src.dtype)
             x = [x[0], audio_src * carry]
 
-        compile_allocations = comfy.model_prefetch.malloc_graph_enabled(x[0].device)
+        compile_allocations = comfy.model_prefetch.malloc_graph_enabled(x[0].device) and not getattr(self.blocks, "stream_slots", 0)
         if compile_allocations:
             out = [torch.empty_like(x[0]), torch.empty_like(x[1])]
             comfy.model_prefetch.malloc_graph_begin(x[0].device)
@@ -835,7 +836,7 @@ class MiniMaxH3ImageModel(MiniMaxH3Model):
         self.pdd_sigmas = [float(s) for s in pdd_sigmas]
 
     def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
-        compile_allocations = comfy.model_prefetch.malloc_graph_enabled(x.device)
+        compile_allocations = comfy.model_prefetch.malloc_graph_enabled(x.device) and not getattr(self.blocks, "stream_slots", 0)
         if compile_allocations:
             out = torch.empty_like(x)
             comfy.model_prefetch.malloc_graph_begin(x.device)

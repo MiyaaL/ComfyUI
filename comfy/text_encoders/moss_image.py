@@ -14,6 +14,8 @@ class MOSSImageTokenizer(comfy.text_encoders.qwen35.Qwen35ImageTokenizer):
 
 
 class MOSSImageTEModel(sd1_clip.SD1ClipModel):
+    block_stream_family = "moss_image"
+
     def __init__(self, device="cpu", dtype=None, model_options={}, mtp=False):
         clip_model = lambda **kw: comfy.text_encoders.qwen35.Qwen35ClipModel(**kw, layer="last", layer_idx=None, model_type="qwen35_9b", mtp=mtp)
         super().__init__(device=device, dtype=dtype, name="qwen35_9b", clip_model=clip_model, model_options=model_options)

@@ -1689,7 +1689,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 if return_weight:
                     return weight
 
-                assert inplace_update is False  # TODO: eventually remove the inplace_update stuff
+                if inplace_update and "weight" in getattr(self, "_stream_readonly_weights", ()):
+                    # Hooks compute on the load device even when the canonical
+                    # parameter is a CPU mapping.
+                    weight = weight.to(self.weight.device, copy=True)
+                else:
+                    assert inplace_update is False  # TODO: eventually remove the inplace_update stuff
                 self.weight = torch.nn.Parameter(weight, requires_grad=False)
 
             def _apply(self, fn, recurse=True):  # This is to get torch.compile + moving weights to another device working

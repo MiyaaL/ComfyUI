@@ -380,6 +380,8 @@ class MiniMaxH3AudioVAE(nn.Module):
     Latents are normalized with the stored per-channel latents_mean/std.
     """
 
+    block_stream_family = "minimax_h3"
+
     def __init__(
         self,
         encoder_dim=64,

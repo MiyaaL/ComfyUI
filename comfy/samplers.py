@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import comfy.model_management
+import comfy.block_stream
+import comfy.moss_profile
+import comfy.moss_step_graph
 from .k_diffusion import sampling as k_diffusion_sampling
 from .extra_samplers import uni_pc
 from typing import TYPE_CHECKING, Callable, NamedTuple, Any
@@ -355,6 +358,28 @@ def _calc_cond_batch(model: BaseModel, conds: list[list[dict]], x_in: torch.Tens
 
     return out_conds
 
+def _run_pooled_batches(pool, device_batches, worker):
+    submitted = []
+    results = []
+    first_error = None
+    try:
+        for device, batch in device_batches.items():
+            pool.submit(device, worker, device, batch)
+            submitted.append(device)
+    finally:
+        # Sampling stage cleanup can release resources as soon as this call exits.
+        # Even a failed submission or worker must wait for every submitted device.
+        for device in submitted:
+            values, error = pool.get_result(device)
+            if error is None:
+                results.extend(values)
+            elif first_error is None:
+                first_error = error
+    if first_error is not None:
+        raise first_error
+    return results
+
+
 def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: torch.Tensor, timestep: torch.Tensor, model_options: dict[str]):
     # NOTE: keep in sync with _calc_cond_batch above. Same conds-by-hooks
     # accumulation, memory-fit batching, and output aggregation, but adds a
@@ -544,22 +569,11 @@ def _calc_cond_batch_multigpu(model: BaseModel, conds: list[list[dict]], x_in: t
     results: list[thread_result] = []
     thread_pool: comfy.multigpu.MultiGPUThreadPool = model_options.get("multigpu_thread_pool")
 
-    # Submit all GPU work to pool threads
-    pool_devices = []
-    for device, batch_tuple in device_batched_hooked_to_run.items():
-        if thread_pool is not None:
-            thread_pool.submit(device, _handle_batch_pooled, device, batch_tuple)
-            pool_devices.append(device)
-        else:
-            # Fallback: no pool, run everything on main thread
+    if thread_pool is not None:
+        results = _run_pooled_batches(thread_pool, device_batched_hooked_to_run, _handle_batch_pooled)
+    else:
+        for device, batch_tuple in device_batched_hooked_to_run.items():
             _handle_batch(device, batch_tuple, results)
-
-    # Collect results from pool workers
-    for device in pool_devices:
-        worker_results, error = thread_pool.get_result(device)
-        if error is not None:
-            raise error
-        results.extend(worker_results)
 
     for output, mult, area, batch_chunks, cond_or_uncond, error in results:
         if error is not None:
@@ -1215,6 +1229,25 @@ class CFGGuider:
         ).execute(x, timestep, model_options, seed)
 
     def predict_noise(self, x, timestep, model_options={}, seed=None):
+        if comfy.moss_profile.enabled():
+            n = getattr(self, "_moss_profile_calls", 0) + 1
+            self._moss_profile_calls = n
+            if n == comfy.moss_profile.target_call() and not getattr(self, "_moss_profile_done", False):
+                self._moss_profile_done = True
+                return comfy.moss_profile.run(
+                    lambda: sampling_function(self.inner_model, x, timestep, self.conds.get("negative", None),
+                                              self.conds.get("positive", None), self.cfg,
+                                              model_options=model_options, seed=seed))
+        if comfy.moss_step_graph.enabled() and self.conds.get("positive", None) is not None and not isinstance(self.model_patcher, comfy.model_patcher.BlockStreamPatcher):
+            runner = getattr(self, "_moss_step_graph", None)
+            if runner is None:
+                def _call(sx, st):
+                    return sampling_function(self.inner_model, sx, st, self.conds.get("negative", None),
+                                             self.conds.get("positive", None), self.cfg,
+                                             model_options=model_options, seed=seed)
+                runner = comfy.moss_step_graph.StepGraph(_call, x, timestep)
+                self._moss_step_graph = runner
+            return runner.run(x, timestep)
         return sampling_function(self.inner_model, x, timestep, self.conds.get("negative", None), self.conds.get("positive", None), self.cfg, model_options=model_options, seed=seed)
 
     def inner_sample(self, noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=None):
@@ -1260,7 +1293,8 @@ class CFGGuider:
                 self.model_patcher.pre_run()
                 for multigpu_patcher in multigpu_patchers:
                     multigpu_patcher.pre_run()
-                output = self.inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
+                with comfy.block_stream.sampling_stage(self.model_patcher, self.model_options):
+                    output = self.inner_sample(noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
             finally:
                 thread_pool = self.model_options.pop("multigpu_thread_pool", None)
                 if thread_pool is not None:

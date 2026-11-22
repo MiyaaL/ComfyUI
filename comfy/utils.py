@@ -1021,10 +1021,25 @@ def set_attr_buffer(obj, attr, value):
 
 def copy_to_param(obj, attr, value):
     # inplace update tensor instead of replacing it
-    attrs = attr.split(".")
-    for name in attrs[:-1]:
-        obj = getattr(obj, name)
-    prev = getattr(obj, attrs[-1])
+    obj, name = resolve_attr(obj, attr)
+    prev = getattr(obj, name)
+    if name in getattr(obj, "_stream_readonly_weights", ()):
+        # Retain copy_'s casting/broadcast semantics without writing through a
+        # read-only mapping or mutating a cached quantized hook result.
+        replacement = torch.empty_like(prev)
+        replacement.copy_(value)
+        if name in obj._parameters:
+            set_attr_param(obj, name, replacement)
+        else:
+            set_attr_buffer(obj, name, replacement)
+        return
+    raw = getattr(prev, "_qdata", prev)
+    if raw.device.type == "cpu" and raw.layout == torch.strided:
+        storage = raw.untyped_storage()
+        if hasattr(storage, "_comfy_stream_file_version"):
+            # The file still holds the original bytes after this in-place patch.
+            del storage._comfy_stream_file_version
+            storage._comfy_tensor_file_slice = None
     prev.data.copy_(value)
 
 def get_attr(obj, attr: str):

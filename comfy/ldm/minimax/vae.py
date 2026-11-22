@@ -563,6 +563,7 @@ class NonCausalViT3DDecoder(nn.Module):
 # Full VAE
 
 class MiniMaxH3VideoVAE(nn.Module):
+    block_stream_family = "minimax_h3"
     comfy_has_chunked_io = True
 
     def __init__(

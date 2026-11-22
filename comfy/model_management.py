@@ -20,6 +20,7 @@ from __future__ import annotations
 import psutil
 import logging
 from enum import Enum
+from contextvars import ContextVar
 from comfy.cli_args import args, PerformanceFeature
 import threading
 import torch
@@ -1393,6 +1394,7 @@ stream_counters = {}
 STREAM_CAST_BUFFERS = {}
 LARGEST_CASTED_WEIGHT = (None, 0)
 STREAM_AIMDO_CAST_BUFFERS = {}
+STAGE_AIMDO_CAST_BUFFERS = ContextVar("stage_aimdo_cast_buffers", default=None)
 LARGEST_AIMDO_CASTED_WEIGHT = (None, 0)
 CROSS_STEP_STATE = weakref.WeakSet()
 
@@ -1435,10 +1437,16 @@ def get_cast_buffer(offload_stream, device, size, ref):
     return cast_buffer
 
 def get_aimdo_cast_buffer(offload_stream, device):
-    cast_buffer = STREAM_AIMDO_CAST_BUFFERS.get(offload_stream, None)
+    buffers = STREAM_AIMDO_CAST_BUFFERS
+    owned = STAGE_AIMDO_CAST_BUFFERS.get()
+    # Reuse an existing shared buffer. Newly allocated scratch can then be
+    # returned by this encoder without invalidating another model's buffers.
+    if owned is not None and device == owned[0] and offload_stream not in buffers:
+        buffers = owned[1]
+    cast_buffer = buffers.get(offload_stream)
     if cast_buffer is None:
         cast_buffer = comfy_aimdo.vram_buffer.VRAMBuffer(DEFAULT_AIMDO_CAST_BUFFER_RESERVATION_SIZE, device.index)
-        STREAM_AIMDO_CAST_BUFFERS[offload_stream] = cast_buffer
+        buffers[offload_stream] = cast_buffer
     return cast_buffer
 
 def reset_cast_buffers():

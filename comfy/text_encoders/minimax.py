@@ -154,12 +154,16 @@ class PH3ImageClipModel(MiniMaxH3ClipModel):
 
 
 class MiniMaxH3TEModel(comfy.sd1_clip.SD1ClipModel):
+    block_stream_family = "minimax_h3"
+
     def __init__(self, device="cpu", dtype=None, model_options={}):
         super().__init__(device=device, dtype=dtype, name="qwen3vl_32b",
                          clip_model=MiniMaxH3ClipModel, model_options=model_options)
 
 
 class PH3ImageTEModel(comfy.sd1_clip.SD1ClipModel):
+    block_stream_family = "minimax_h3_image"
+
     def __init__(self, device="cpu", dtype=None, model_options={}):
         super().__init__(device=device, dtype=dtype, name="qwen3vl_4b",
                          clip_model=PH3ImageClipModel, model_options=model_options)

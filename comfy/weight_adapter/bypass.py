@@ -15,6 +15,7 @@ This is useful for:
     - Supporting multiple adapters with different strengths dynamically
 """
 
+import copy
 import logging
 from typing import Optional, Union
 
@@ -23,6 +24,7 @@ import torch.nn as nn
 
 import comfy.model_management
 from .base import WeightAdapterBase, WeightAdapterTrainBase
+from .lora import LoRAAdapter
 from comfy.patcher_extension import PatcherInjection
 
 # Type alias for adapters that support bypass mode
@@ -120,8 +122,13 @@ class BypassForwardHook:
         module: nn.Module,
         adapter: BypassAdapter,
         multiplier: float = 1.0,
+        stream_weights: bool = False,
     ):
         self.module = module
+        self.stream_weights = stream_weights
+        if stream_weights:
+            adapter = copy.copy(adapter)
+            self.host_weights = adapter.weights
         self.adapter = adapter
         self.multiplier = multiplier
         self.original_forward = None
@@ -174,7 +181,7 @@ class BypassForwardHook:
         h_out = self.adapter.h(x, base_out)
         return self.adapter.g(base_out + h_out)
 
-    def inject(self):
+    def inject(self, device=None):
         """Replace module forward with bypass version."""
         if self.original_forward is not None:
             logging.debug(
@@ -185,7 +192,8 @@ class BypassForwardHook:
         # Move adapter weights to compute device (GPU)
         # Use get_torch_device() instead of module.weight.device because
         # with offloading, module weights may be on CPU while compute happens on GPU
-        device = comfy.model_management.get_torch_device()
+        if device is None:
+            device = comfy.model_management.get_torch_device()
 
         # Get dtype from module weight if available
         dtype = None
@@ -196,7 +204,17 @@ class BypassForwardHook:
         if dtype is not None and dtype not in (torch.float32, torch.float16, torch.bfloat16):
             dtype = None
 
-        self._move_adapter_weights_to_device(device, dtype)
+        if self.stream_weights and not comfy.model_management.in_training:
+            # The block stream temporarily binds these same list entries to its GPU slot.
+            self.adapter.weights = [
+                w.to(device="cpu", dtype=dtype) if isinstance(w, torch.Tensor) else w
+                for w in self.host_weights
+            ]
+            if not hasattr(self.module, "_streamed_bypass_weights"):
+                self.module._streamed_bypass_weights = {}
+            self.module._streamed_bypass_weights[self] = self.adapter.weights
+        else:
+            self._move_adapter_weights_to_device(device, dtype)
 
         self.original_forward = self.module.forward
         self.original_force_forward = getattr(self.module, "comfy_force_forward", False)
@@ -256,8 +274,27 @@ class BypassForwardHook:
             logging.debug(f"[BypassHook] Not injected for {type(self.module).__name__}")
             return  # Not injected
 
-        self.module.forward = self.original_forward
-        self.module.comfy_force_forward = self.original_force_forward
+        successor = None
+        if hasattr(self.module, "_streamed_bypass_weights"):
+            # Patcher injections may eject in insertion order even when forwards are nested.
+            hook = getattr(self.module.forward, "__self__", None)
+            while isinstance(hook, BypassForwardHook) and hook is not self:
+                if hook.original_forward == self._bypass_forward:
+                    successor = hook
+                    break
+                hook = getattr(hook.original_forward, "__self__", None)
+        if self.stream_weights:
+            active = getattr(self.module, "_streamed_bypass_weights", {})
+            active.pop(self, None)
+            self.adapter.weights = self.host_weights
+            if not active and hasattr(self.module, "_streamed_bypass_weights"):
+                del self.module._streamed_bypass_weights
+        if successor is None:
+            self.module.forward = self.original_forward
+            self.module.comfy_force_forward = self.original_force_forward
+        else:
+            successor.original_forward = self.original_forward
+            successor.original_force_forward = self.original_force_forward
         self.original_forward = None
         logging.debug(
             f"[BypassHook] Ejected bypass forward for {type(self.module).__name__}"
@@ -338,24 +375,14 @@ class BypassInjectionManager:
             )
             return None
 
-    def create_injections(self, model: nn.Module) -> list[PatcherInjection]:
-        """
-        Create PatcherInjection objects for all registered adapters.
-
-        Args:
-            model: The model to inject into (e.g., model_patcher.model)
-
-        Returns:
-            List of PatcherInjection objects to use with model_patcher.set_injections()
-        """
-        self.hooks.clear()
-
-        logging.debug(
-            f"[BypassManager] create_injections called with {len(self.adapters)} adapters"
-        )
-        logging.debug(f"[BypassManager] Model type: {type(model).__name__}")
-
-        for key, (adapter, strength) in self.adapters.items():
+    def _build_hooks(self, model, adapters, replica=False):
+        hooks = []
+        dm = getattr(model, "diffusion_model", None)
+        container = getattr(dm, "streamed_block_container", None)
+        stream_prefix = None
+        if container and not comfy.model_management.in_training and getattr(getattr(dm, container), "stream_slots", 0):
+            stream_prefix = f"diffusion_model.{container}."
+        for key, (adapter, strength) in adapters.items():
             logging.debug(f"[BypassManager] Looking for module: {key}")
             module = self._get_module_by_key(model, key)
 
@@ -372,28 +399,49 @@ class BypassInjectionManager:
             logging.debug(
                 f"[BypassManager] Creating hook for {key} (module type={type(module).__name__}, weight shape={module.weight.shape})"
             )
-            hook = BypassForwardHook(module, adapter, multiplier=strength)
-            self.hooks.append(hook)
+            stream = (stream_prefix is not None and key.startswith(stream_prefix)
+                      and isinstance(adapter, LoRAAdapter) and isinstance(adapter.weights, (list, tuple))
+                      and all(w is None or isinstance(w, (torch.Tensor, int, float)) for w in adapter.weights))
+            if not stream and (stream_prefix or replica) and isinstance(adapter, WeightAdapterBase):
+                # Non-block adapters on a streamed model may also reside on different GPUs.
+                adapter = copy.copy(adapter)
+            hooks.append(BypassForwardHook(module, adapter, multiplier=strength, stream_weights=stream))
+        return hooks, getattr(dm, container) if stream_prefix else None
 
-        logging.debug(f"[BypassManager] Created {len(self.hooks)} hooks")
+    def create_injections(self, model: nn.Module) -> list[PatcherInjection]:
+        """Create runtime hooks for the model and any independently loaded streaming replicas."""
+        adapters = self.adapters.copy()
+        self.hooks, primary_blocks = self._build_hooks(model, adapters)
+        by_model = {model: (self.hooks, primary_blocks)}
 
-        # Create single injection that manages all hooks
         def inject_all(model_patcher):
-            logging.debug(
-                f"[BypassManager] inject_all called, injecting {len(self.hooks)} hooks"
-            )
-            for hook in self.hooks:
-                hook.inject()
-                logging.debug(
-                    f"[BypassManager] Injected hook for {type(hook.module).__name__}"
-                )
+            target = model_patcher.model if primary_blocks is not None else model
+            if target not in by_model:
+                by_model[target] = self._build_hooks(target, adapters, replica=True)
+            hooks, blocks = by_model[target]
+            device = model_patcher.load_device if primary_blocks is not None else None
+            try:
+                for hook in hooks:
+                    hook.inject(device)
+                if blocks is not None:
+                    from comfy.block_stream import refresh_weight_reserve
+                    refresh_weight_reserve(blocks)
+            except BaseException:
+                eject_all(model_patcher)
+                raise
 
         def eject_all(model_patcher):
-            logging.debug(
-                f"[BypassManager] eject_all called, ejecting {len(self.hooks)} hooks"
-            )
-            for hook in self.hooks:
+            target = model_patcher.model if primary_blocks is not None else model
+            if target not in by_model:
+                return
+            hooks, blocks = by_model[target]
+            for hook in hooks:
                 hook.eject()
+            if target is not model:
+                del by_model[target]
+            if blocks is not None:
+                from comfy.block_stream import refresh_weight_reserve
+                refresh_weight_reserve(blocks)
 
         return [PatcherInjection(inject=inject_all, eject=eject_all)]
 

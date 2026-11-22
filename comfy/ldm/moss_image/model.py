@@ -1,3 +1,4 @@
+import os
 import torch
 from torch import nn
 
@@ -8,6 +9,7 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 import comfy.utils
+from comfy.block_stream import block_sequence
 from comfy.ldm.flux.layers import timestep_embedding
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
 
@@ -53,10 +55,136 @@ def residual(x, y, mod, i, ref):
     return x
 
 
+_FUSED = None
+
+
+def _fused_int8():
+    """(moss_kernels, ck_cuda) when the ported fused kernels are usable."""
+    global _FUSED
+    if comfy.model_management.in_training or os.environ.get("MOSS_DISABLE_FUSED"):
+        return None
+    if _FUSED is None:
+        try:
+            import comfy.moss_kernels as mk
+            import comfy_kitchen.backends.cuda as ckcuda
+
+            if mk.available():
+                mk.warmup()
+                _FUSED = (mk, ckcuda)
+            else:
+                _FUSED = False
+        except Exception:
+            _FUSED = False
+    return _FUSED or None
+
+
+def _quant_weight(linear, x):
+    """Raw int8 qdata + per-row scale of a loaded QuantizedTensor, or None."""
+    weight, bias, offload = comfy.ops.cast_bias_weight(linear, x, offloadable=True)
+    p = getattr(weight, "_params", None)
+    ok = (
+        bias is None
+        and hasattr(weight, "_qdata")
+        and p is not None
+        and getattr(p, "convrot", False)
+        and getattr(p, "convrot_groupsize", 256) == 256
+        and not getattr(p, "transposed", False)
+        and getattr(p, "scale", None) is not None
+    )
+    if not ok:
+        comfy.ops.uncast_bias_weight(linear, weight, bias, offload)
+        return None
+    q = weight._qdata
+    if q.dtype != torch.int8 or q.dim() != 2:
+        comfy.ops.uncast_bias_weight(linear, weight, bias, offload)
+        return None
+    if not q.is_contiguous():
+        q = q.contiguous()
+    s = p.scale
+    n = q.shape[0]
+    if s.numel() == 1:
+        s = s.expand(n)
+    s = s.reshape(-1).contiguous()
+    return q, s, weight, bias, offload
+
+
 def rope_split_half(x, pe):
     # differentiable split-half RoPE for training, the kitchen ops have no autograd
     x_ = x.to(pe.dtype).unflatten(-1, (2, -1)).movedim(-2, -1).unsqueeze(-2)
     return (pe[..., 0] * x_[..., 0] + pe[..., 1] * x_[..., 1]).movedim(-1, -2).flatten(-2).type_as(x)
+
+
+_Q8 = None
+_Q8_OFF = False
+_Q8_CU = {}
+_Q8_WS = {}
+
+_AP = None
+_AP_OFF = False
+_APF = None
+_APF_OFF = False
+
+
+def _attn_prepass():
+    """MOSS_ATTN_VQUANT=1: our V quantizer in comfy-kitchen's split INT8 attention path."""
+    global _AP, _AP_OFF
+    if _AP_OFF or os.environ.get("MOSS_ATTN_VQUANT", "1") == "0":
+        return None
+    if _AP is None:
+        try:
+            import comfy.attn_prepass as ap
+
+            _AP = ap if ap.available() else False
+        except Exception:
+            _AP = False
+    return _AP or None
+
+
+def _attn_prepass_fused():
+    """MOSS_ATTN_QKFUSE=1 (C2): one kernel for rms_rope + q/k quant, plus our V quantizer.
+
+    Off by default; C1 above stays the fallback when it fails or is disabled.
+    """
+    global _APF, _APF_OFF
+    if _APF_OFF or os.environ.get("MOSS_ATTN_QKFUSE", "0") == "0":
+        return None
+    if _APF is None:
+        try:
+            import comfy.attn_prepass as ap
+
+            _APF = ap if (ap.available() and hasattr(ap, "forward_fused")) else False
+        except Exception:
+            _APF = False
+    return _APF or None
+
+
+def _moss_q8():
+    global _Q8, _Q8_OFF
+    if _Q8_OFF or os.environ.get("MOSS_Q8_ATTENTION", "0") == "0":
+        return None
+    if _Q8 is None:
+        try:
+            import comfy.moss_q8 as q8
+
+            _Q8 = q8 if q8.available() else False
+        except Exception:
+            _Q8 = False
+    return _Q8 or None
+
+
+def _q8_buffers(b, n, heads, device):
+    key = (b, n, str(device))
+    cu = _Q8_CU.get(key)
+    if cu is None:
+        cu = torch.arange(0, (b + 1) * n, n, dtype=torch.int32, device=device)
+        _Q8_CU[key] = cu
+    key = (b, n, heads, str(device))
+    ws = _Q8_WS.get(key)
+    if ws is None:
+        q8 = _Q8
+        ws = torch.empty(q8.workspace_bytes(b * n, b * n, b, n, heads, heads), dtype=torch.uint8, device=device)
+        _Q8_WS[key] = ws
+    return cu, ws
 
 
 def attention(q, k, v, q_norm, k_norm, pe, heads, comfy_attention, transformer_options, ref_kv=None, kv_out=None, mask=None):
@@ -68,9 +196,47 @@ def attention(q, k, v, q_norm, k_norm, pe, heads, comfy_attention, transformer_o
     else:
         q_scale, _, q_stream = comfy.ops.cast_bias_weight(q_norm, q, offloadable=True)
         k_scale, _, k_stream = comfy.ops.cast_bias_weight(k_norm, k, offloadable=True)
+        qkf = _attn_prepass_fused()
+        if qkf is not None and kv_out is None and ref_kv is None and mask is None:
+            # C2: q,k go in raw and the fused kernel norms, ropes and quantizes them itself
+            global _APF_OFF
+            try:
+                fused_out = qkf.forward_fused(q, k, v, pe, q_scale, k_scale, q_norm.eps, heads)
+            except Exception as e:
+                _APF_OFF = True
+                qkf.record_fallback(e)
+                fused_out = None
+            finally:
+                comfy.ops.uncast_bias_weight(q_norm, q_scale, None, q_stream)
+                comfy.ops.uncast_bias_weight(k_norm, k_scale, None, k_stream)
+            if fused_out is not None:
+                return fused_out
+            q_scale, _, q_stream = comfy.ops.cast_bias_weight(q_norm, q, offloadable=True)
+            k_scale, _, k_stream = comfy.ops.cast_bias_weight(k_norm, k, offloadable=True)
         q, k = comfy.quant_ops.ck.rms_rope_split_half(q, k, pe, q_scale, k_scale, q_norm.eps)
         comfy.ops.uncast_bias_weight(q_norm, q_scale, None, q_stream)
         comfy.ops.uncast_bias_weight(k_norm, k_scale, None, k_stream)
+    q8 = _moss_q8()
+    if q8 is not None and kv_out is None and ref_kv is None and mask is None:
+        global _Q8_OFF
+        d = q.shape[-1]
+        try:
+            cu, ws = _q8_buffers(B, N, heads, q.device)
+            qf = q.reshape(B * N, heads, d).contiguous()
+            kf = k.reshape(B * N, heads, d).contiguous()
+            vf = v.reshape(B * N, heads, d).contiguous()
+            out = q8.attention(qf, kf, vf, cu, cu, N, d ** -0.5, ws)
+            return out.reshape(B, N, heads * d)
+        except Exception:
+            _Q8_OFF = True
+    ap = _attn_prepass()
+    if ap is not None and kv_out is None and ref_kv is None and mask is None:
+        global _AP_OFF
+        try:
+            return ap.forward(q, k, v, heads)
+        except Exception as e:
+            _AP_OFF = True
+            ap.record_fallback(e)
     q, k = q.flatten(2), k.flatten(2)
     if kv_out is not None:
         kv_out[:, 0].copy_(k)
@@ -137,25 +303,195 @@ class Block(nn.Module):
         self.proj["ffn_up_gate"] = operations.Linear(dim, 2 * ffn_dim, bias=False, dtype=dtype, device=device)
         self.proj["ffn_down"] = operations.Linear(ffn_dim, dim, bias=False, dtype=dtype, device=device)
 
+    def _fused_qkv(self, x, mod):
+        """norm1 + qkv GEMM with the ported fused RMSNorm+ConvRot quantizer."""
+        if not self.fused_qkv:
+            return None
+        fused = _fused_int8()
+        if fused is None:
+            return None
+        mk, _ = fused
+        b, n, d = x.shape
+        if mod[0].shape[0] != 1:
+            return None
+        x2 = x.reshape(b * n, d)
+        qw = _quant_weight(self.proj["qkv"], x2)
+        if qw is None:
+            return None
+        wq, ws, w, bias, off = qw
+        nw, nb, noff = comfy.ops.cast_bias_weight(self.norm1, x, offloadable=True)
+        try:
+            q, s = mk.rms_norm_quant(
+                x2, nw,
+                mod[1].reshape(-1).contiguous(),
+                mod[0].reshape(-1).contiguous(),
+            )
+            out = torch.empty((b * n, 3 * d), dtype=torch.bfloat16, device=x.device)
+            mk.plain(q, s, wq, ws, None, out)
+        finally:
+            comfy.ops.uncast_bias_weight(self.proj["qkv"], w, bias, off)
+            comfy.ops.uncast_bias_weight(self.norm1, nw, nb, noff)
+        return out.reshape(b, n, 3 * d).chunk(3, dim=-1)
+    def _fused_up(self, x, mod, out):
+        """Baseline o-proj + the ported fused SiTU-GLU up_gate, baseline down."""
+        fused = _fused_int8()
+        if fused is None:
+            return None
+        mk, ckcuda = fused
+        x = residual(x, self.proj["o"](out), mod, 2, None)
+        d = x.shape[-1]
+        m = x.numel() // d
+        y = modulate(x, self.norm2, mod, 3, None)
+        y2 = y.reshape(m, d)
+        qu = _quant_weight(self.proj["ffn_up_gate"], y2)
+        if qu is None:
+            raise RuntimeError("MOSS fused path: ffn_up_gate is not INT8 ConvRot")
+        wq, ws, w, b, off = qu
+        f = wq.shape[0] // 2
+        ffn = torch.empty((m, f), dtype=torch.bfloat16, device=y.device)
+        try:
+            xq, xs = ckcuda.quantize_int8_rowwise_convrot64(y2, 256)
+            mk.situ_glu(xq, xs, wq, ws, ffn)
+        finally:
+            comfy.ops.uncast_bias_weight(self.proj["ffn_up_gate"], w, b, off)
+        down = self.proj["ffn_down"](ffn).reshape(x.shape[:-1] + (d,))
+        return residual(x, down, mod, 5, None)
+
+    def _fused_tail(self, x, mod, out):
+        """o-proj + FFN with the ported moss fused INT8 GEMM epilogues.
+
+        The activation quantization is comfy-kitchen's ConvRot H256 quantizer,
+        which is bit-identical to its int8_linear's. Returns None when this
+        block's weights are not int8 ConvRot (the caller falls back).
+        """
+        fused = _fused_int8()
+        if fused is None:
+            return None
+        mk, ckcuda = fused
+        d = x.shape[-1]
+        m = x.numel() // d
+        x2 = x.reshape(m, d)
+        out2 = out.reshape(m, d)
+
+        qo = _quant_weight(self.proj["o"], out2)
+        if qo is None:
+            return None
+        wq, ws, w, b, off = qo
+        try:
+            if os.environ.get("MOSS_NATIVE_ROTATE", "1") == "1":
+                xq, xs = mk.rotate_quant(out2, ck_exact=True)
+            else:
+                xq, xs = ckcuda.quantize_int8_rowwise_convrot64(out2, 256)
+            mk.gated_residual(xq, xs, wq, ws, None, mod[2].reshape(-1).contiguous(), x2)
+        finally:
+            comfy.ops.uncast_bias_weight(self.proj["o"], w, b, off)
+
+        m2 = m
+        qu = _quant_weight(self.proj["ffn_up_gate"], x2)
+        if qu is None:
+            raise RuntimeError("MOSS fused path: ffn_up_gate is not INT8 ConvRot")
+        wq, ws, w, b, off = qu
+        f = wq.shape[0] // 2
+        ffn = torch.empty((m2, f), dtype=torch.bfloat16, device=x.device)
+        nw = None
+        try:
+            if mod[3].shape[0] == 1:
+                nw, nb, noff = comfy.ops.cast_bias_weight(self.norm2, x, offloadable=True)
+                try:
+                    xq, xs = mk.rms_norm_quant(
+                        x2, nw,
+                        mod[4].reshape(-1).contiguous(),
+                        mod[3].reshape(-1).contiguous(),
+                    )
+                finally:
+                    comfy.ops.uncast_bias_weight(self.norm2, nw, nb, noff)
+                    nw = None
+            else:
+                y = modulate(x, self.norm2, mod, 3, None)
+                y2 = y.reshape(m2, d)
+                xq, xs = ckcuda.quantize_int8_rowwise_convrot64(y2, 256)
+            mk.situ_glu(xq, xs, wq, ws, ffn)
+        finally:
+            comfy.ops.uncast_bias_weight(self.proj["ffn_up_gate"], w, b, off)
+
+        qd = _quant_weight(self.proj["ffn_down"], ffn)
+        if qd is None:
+            raise RuntimeError("MOSS fused path: ffn_down is not INT8 ConvRot")
+        wq, ws, w, b, off = qd
+        try:
+            if os.environ.get("MOSS_NATIVE_ROTATE", "1") == "1":
+                xq, xs = mk.rotate_quant(ffn, ck_exact=True)
+            else:
+                xq, xs = ckcuda.quantize_int8_rowwise_convrot64(ffn, 256)
+            mk.gated_residual(xq, xs, wq, ws, None, mod[5].reshape(-1).contiguous(), x2)
+        finally:
+            comfy.ops.uncast_bias_weight(self.proj["ffn_down"], w, b, off)
+        return x
+
     def forward(self, x, mod, pe, transformer_options={}, ref=None, ref_kv=None, kv_out=None, mask=None):
         # ref: (first reference token, their t=0 modulation) when the references are in the sequence
-        y = modulate(x, self.norm1, mod, 0, ref)
-        if self.fused_qkv:
-            q, k, v = self.proj["qkv"](y).chunk(3, dim=-1)
+        # Bypass adapters wrap the Linear forward. Native GEMMs consume its raw weight.
+        fuse = ref is None and not any(
+            getattr(p, "comfy_force_forward", False) or
+            any(getattr(h, "moss_disable_fused", False) for h in p._forward_hooks.values())
+            for p in self.proj.values()
+        )
+        if fuse:
+            qkv = self._fused_qkv(x, mod)
         else:
-            q, k, v = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
-        del y
+            qkv = None
+        if qkv is not None:
+            q, k, v = qkv
+        else:
+            y = modulate(x, self.norm1, mod, 0, ref)
+            if self.fused_qkv:
+                q, k, v = self.proj["qkv"](y).chunk(3, dim=-1)
+            else:
+                q, k, v = self.proj["q"](y), self.proj["k"](y), self.proj["v"](y)
+            del y
         out = attention(q, k, v, self.q_norm, self.k_norm, pe, self.num_heads, self.comfy_attention, transformer_options, ref_kv, kv_out, mask)
+
         del q, k, v
+        if fuse:
+            mode = os.environ.get("MOSS_FUSED_MODE", "full")
+            if mode == "up":
+                fused_out = self._fused_up(x, mod, out)
+            elif mode != "off":
+                fused_out = self._fused_tail(x, mod, out)
+            else:
+                fused_out = None
+            if fused_out is not None:
+                return fused_out
         x = residual(x, self.proj["o"](out), mod, 2, ref)
         del out
         y = modulate(x, self.norm2, mod, 3, ref)
         y = self.proj["ffn_up_gate"](y)
         # situ on the [hidden | gate] halves; int8 weights fold it into the activation quantization
-        return residual(x, comfy.ops.linear_input_act(self.proj["ffn_down"], y, "situ"), mod, 5, ref)
+        down = self.proj["ffn_down"]
+        if down._forward_hooks or down._forward_pre_hooks:
+            if (transformer_options.get("block_stream_stage") is not None and
+                    y.nbytes > (192 << 20) and not torch.is_grad_enabled()):
+                # Bound elementwise temporaries. Both quantized projections and
+                # their hooks retain the full token sequence and its scales.
+                width = y.shape[-1] // 2
+                activated = y.new_empty((*y.shape[:-1], width))
+                rows = max(1, (32 << 20) // (y.shape[0] * width * y.element_size()))
+                for start in range(0, y.shape[1], rows):
+                    section = slice(start, start + rows)
+                    activated[:, section].copy_(situ(*y[:, section].chunk(2, dim=-1)))
+                del y
+            else:
+                activated = situ(*y.chunk(2, dim=-1))
+                del y
+            y = down(activated)
+        else:
+            y = comfy.ops.linear_input_act(down, y, "situ")
+        return residual(x, y, mod, 5, ref)
 
 
 class MOSSImage(nn.Module):
+    streamed_block_container = "layers"
+
     def __init__(self, dim=3072, ffn_dim=8192, num_heads=24, num_layers=42, text_dim=4096, latent_channels=128, fused_qkv=False, image_model=None, dtype=None, device=None, operations=None):
         super().__init__()
         self.dtype = dtype
@@ -203,11 +539,9 @@ class MOSSImage(nn.Module):
         vec = self.time_embedding(timestep_embedding(torch.zeros(1, device=x.device), 256).to(x.dtype))
         mod = self.shared_block_modulation(vec).unflatten(-1, (6, -1)).unsqueeze(2).unbind(1)
         kv = x.new_empty((x.shape[0], len(self.layers), 2) + x.shape[1:])
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, transformer_options)
-        for i, block in enumerate(self.layers):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, block, x.dtype)
-            x = block(x, mod, pe, transformer_options, kv_out=kv[:, i])
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None)
+        with block_sequence(self.layers, x.device, transformer_options, dtype=x.dtype) as sequence:
+            for i, block in sequence:
+                x = block(x, mod, pe, transformer_options, kv_out=kv[:, i])
         return kv
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
@@ -256,19 +590,15 @@ class MOSSImage(nn.Module):
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         transformer_options["total_blocks"] = len(self.layers)
         transformer_options["block_type"] = "single"
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
-        comfy.model_prefetch.malloc_graph_begin(device)
-        for i, block in enumerate(self.layers):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
-            transformer_options["block_index"] = i
-            if ("single_block", i) in blocks_replace:
-                def block_wrap(args):
-                    return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i], mask=mask)}
-                x = blocks_replace[("single_block", i)]({"img": x, "vec": vec, "mod": mod, "pe": pe, "transformer_options": transformer_options}, {"original_block": block_wrap})["img"]
-            else:
-                x = block(x, mod, pe, transformer_options, ref, None if ref_kv is None else ref_kv[:, i], mask=mask)
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
-        comfy.model_prefetch.malloc_graph_end()
+        with block_sequence(self.layers, device, transformer_options, dtype=dtype, malloc_scope="block", malloc_graph=True) as sequence:
+            for i, block in sequence:
+                transformer_options["block_index"] = i
+                if ("single_block", i) in blocks_replace:
+                    def block_wrap(args):
+                        return {"img": block(args["img"], args["mod"], args["pe"], args["transformer_options"], ref, None if ref_kv is None else ref_kv[:, i], mask=mask)}
+                    x = blocks_replace[("single_block", i)]({"img": x, "vec": vec, "mod": mod, "pe": pe, "transformer_options": transformer_options}, {"original_block": block_wrap})["img"]
+                else:
+                    x = block(x, mod, pe, transformer_options, ref, None if ref_kv is None else ref_kv[:, i], mask=mask)
 
         out = self.final_linear_video(modulated_rms_norm(x[:, :H * W], self.final_norm_video, head_scale, head_shift))
         return out.transpose(1, 2).reshape(B, self.latent_channels, H, W)

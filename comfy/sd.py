@@ -102,6 +102,8 @@ import comfy.text_encoders.fibo2
 import comfy.text_encoders.pan2
 
 import comfy.model_patcher
+import comfy.block_stream
+import comfy.stream_stage
 import comfy.lora
 import comfy.lora_convert
 import comfy.hooks
@@ -260,8 +262,12 @@ class CLIP:
         if dtype is None:
             dtype = model_management.text_encoder_dtype(load_device)
 
+        residency_limit = 0
+        if not disable_dynamic and issubclass(comfy.model_patcher.CoreModelPatcher, comfy.model_patcher.ModelPatcherDynamic):
+            residency_limit = comfy.block_stream.text_encoder_residency_limit(clip, load_device, offload_device)
         params['dtype'] = dtype
-        params['device'] = model_options.get("initial_device", model_management.text_encoder_initial_device(load_device, offload_device, parameters * model_management.dtype_size(dtype)))
+        initial_device = offload_device if residency_limit else model_management.text_encoder_initial_device(load_device, offload_device, parameters * model_management.dtype_size(dtype))
+        params['device'] = model_options.get("initial_device", initial_device)
         params['model_options'] = model_options
 
         self.cond_stage_model = clip(**(params))
@@ -280,6 +286,9 @@ class CLIP:
         te_disable_dynamic = disable_dynamic or getattr(self.cond_stage_model, "disable_offload", False)
         ModelPatcher = comfy.model_patcher.ModelPatcher if te_disable_dynamic else comfy.model_patcher.CoreModelPatcher
         self.patcher = ModelPatcher(self.cond_stage_model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(state_dict))
+        if residency_limit and self.patcher.is_dynamic():
+            self.patcher.set_attachments("vbar_residency_limit_bytes", residency_limit)
+            logging.info("%s text encoder VBAR residency limit: %d MiB", type(self.cond_stage_model).__name__, residency_limit // 1024 ** 2)
         #Match torch.float32 hardcode upcast in TE implemention
         self.patcher.set_model_compute_dtype(torch.float32)
         self.patcher.hook_mode = comfy.hooks.EnumHookMode.MinVram
@@ -347,6 +356,7 @@ class CLIP:
             pooled_dict["hooks"] = self.apply_hooks_to_conds
         return pooled_dict
 
+    @comfy.stream_stage.release_after
     def encode_from_tokens_scheduled(self, tokens, unprojected=False, add_dict: dict[str]={}, show_pbar=True):
         all_cond_pooled: list[tuple[torch.Tensor, dict[str]]] = []
         all_hooks = self.patcher.forced_hooks
@@ -410,6 +420,7 @@ class CLIP:
             all_hooks.reset()
         return all_cond_pooled
 
+    @comfy.stream_stage.release_after
     def encode_from_tokens(self, tokens, return_pooled=False, return_dict=False):
         self.cond_stage_model.reset_clip_options()
 
@@ -505,6 +516,12 @@ class VAE:
         if no_init:
             return
         fast_disk = comfy.storage.state_dict_fast_disk(sd)
+        # This MOSS VAE shares the Flux autoencoder architecture. Its file
+        # provenance distinguishes the dedicated weight set from other VAEs.
+        bn = sd.get("bn.running_mean")
+        moss_vae = bn is not None and os.path.basename(
+            getattr(bn.untyped_storage(), "_comfy_source_path", "")
+        ).casefold() == "moss-image-sft-vae.safetensors"
         is_seedvr2_vae = "decoder.up_blocks.2.upsamplers.0.upscale_conv.weight" in sd
         if not is_seedvr2_vae and 'decoder.up_blocks.0.resnets.0.norm1.weight' in sd.keys(): #diffusers format
             sd = diffusers_convert.convert_vae_state_dict(sd)
@@ -1167,6 +1184,8 @@ class VAE:
         else:
             self.first_stage_model = AutoencoderKL(**(config['params']))
         self.first_stage_model = self.first_stage_model.eval()
+        if moss_vae:
+            self.first_stage_model.block_stream_family = "moss_image"
 
         if device is None:
             device = model_management.vae_device()
@@ -1196,7 +1215,7 @@ class VAE:
             logging.debug("Leftover VAE keys {}".format(u))
 
         logging.info("VAE load device: {}, offload device: {}, dtype: {}".format(self.device, offload_device, self.vae_dtype))
-        self.model_size()
+        comfy.block_stream.configure_vae_residency(self.patcher, self.model_size())
 
     def clone(self):
         n = VAE(no_init=True)
@@ -1362,6 +1381,7 @@ class VAE:
             args["overlap_t"] = overlap_t
         return args
 
+    @comfy.stream_stage.release_after
     def decode(self, samples_in, vae_options={}):
         self.throw_exception_if_invalid()
         pixel_samples = None
@@ -1483,6 +1503,7 @@ class VAE:
             s[-1] = min(s[-1], tile_x)
         return tuple(s)
 
+    @comfy.stream_stage.release_after
     def decode_tiled(self, samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
         memory_used = self.memory_used_decode(self._tile_bounded_shape(samples.shape, tile_x, tile_y, tile_t), self.vae_dtype)
@@ -1515,6 +1536,7 @@ class VAE:
                 output = self.decode_tiled_3d(samples, **args)
         return output.movedim(1, -1)
 
+    @comfy.stream_stage.release_after
     def encode(self, pixel_samples):
         self.throw_exception_if_invalid()
         pixel_samples = self.vae_encode_crop_pixels(pixel_samples)
@@ -1573,6 +1595,7 @@ class VAE:
             samples = self.format_encoded(samples)
         return samples
 
+    @comfy.stream_stage.release_after
     def encode_tiled(self, pixel_samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
         pixel_samples = self.vae_encode_crop_pixels(pixel_samples)
@@ -2310,7 +2333,7 @@ def load_checkpoint(config_path=None, ckpt_path=None, output_vae=True, output_cl
 def load_checkpoint_guess_config(ckpt_path, output_vae=True, output_clip=True, output_clipvision=False, embedding_directory=None, output_model=True, model_options={}, te_model_options={}, disable_dynamic=False):
     sd, metadata = comfy.utils.load_torch_file(ckpt_path, return_metadata=True)
     sd = comfy.checkpoint_convert.convert_checkpoint(sd)
-    out = load_state_dict_guess_config(sd, output_vae, output_clip, output_clipvision, embedding_directory, output_model, model_options, te_model_options=te_model_options, metadata=metadata, disable_dynamic=disable_dynamic)
+    out = load_state_dict_guess_config(sd, output_vae, output_clip, output_clipvision, embedding_directory, output_model, model_options, te_model_options=te_model_options, metadata=metadata, disable_dynamic=disable_dynamic, source_path=ckpt_path)
     if out is None:
         raise RuntimeError("ERROR: Could not detect model type of: {}\n{}".format(ckpt_path, model_detection_error_hint(ckpt_path, sd)))
     if out[0] is not None:
@@ -2375,7 +2398,7 @@ def load_checkpoint_guess_config_clip_only(ckpt_path, embedding_directory=None, 
             disable_dynamic=disable_dynamic)
     return clip.patcher
 
-def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_clipvision=False, embedding_directory=None, output_model=True, model_options={}, te_model_options={}, metadata=None, disable_dynamic=False):
+def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_clipvision=False, embedding_directory=None, output_model=True, model_options={}, te_model_options={}, metadata=None, disable_dynamic=False, source_path=None):
     clip = None
     clipvision = None
     vae = None
@@ -2394,7 +2417,7 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
     model_config = model_detection.model_config_from_unet(sd, diffusion_model_prefix, metadata=metadata)
     if model_config is None:
         logging.warning("Warning, This is not a checkpoint file, trying to load it as a diffusion model only.")
-        diffusion_model = load_diffusion_model_state_dict(sd, model_options={})
+        diffusion_model = load_diffusion_model_state_dict(sd, model_options={}, source_path=source_path)
         if diffusion_model is None:
             return None
         return (diffusion_model, None, VAE(sd={}), None)  # The VAE object is there to throw an exception if it's actually used'
@@ -2422,12 +2445,19 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
             clipvision = clip_vision.load_clipvision_from_sd(sd, model_config.clip_vision_prefix, True)
 
     if output_model:
-        inital_load_device = model_management.unet_inital_load_device(parameters, unet_dtype)
+        offload_device = model_options.get("offload_device", model_management.unet_offload_device())
+        slots = comfy.block_stream.slot_count(model_config.unet_config.get("image_model"), load_device, offload_device)
+        inital_load_device = torch.device("cpu") if slots else model_management.unet_inital_load_device(parameters, unet_dtype)
         model = model_config.get_model(sd, diffusion_model_prefix, device=inital_load_device)
         ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
-        offload_device = model_options.get("offload_device", model_management.unet_offload_device())
+        if slots:
+            container = model.diffusion_model.streamed_block_container
+            comfy.block_stream.index_file_weights(source_path, sd, diffusion_model_prefix + container + ".", "")
+            ModelPatcher = comfy.model_patcher.BlockStreamPatcher
         model_patcher = ModelPatcher(model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(sd))
-        model.load_model_weights(sd, diffusion_model_prefix, assign=model_patcher.is_dynamic())
+        model.load_model_weights(sd, diffusion_model_prefix, assign=bool(slots) or model_patcher.is_dynamic())
+        if slots:
+            comfy.block_stream.configure(model, slots)
 
     if output_vae:
         vae_sd = comfy.utils.state_dict_prefix_replace(sd, {k: "" for k in model_config.vae_key_prefix}, filter_keys=True)
@@ -2479,7 +2509,7 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
     return (model_patcher, clip, vae, clipvision)
 
 
-def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable_dynamic=False):
+def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable_dynamic=False, source_path=None):
     """
     Loads a UNet diffusion model from a state dictionary, supporting both diffusers and regular formats.
 
@@ -2565,12 +2595,20 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
     if model_options.get("fp8_optimizations", False):
         model_config.optimizations["fp8"] = True
 
-    model = model_config.get_model(new_sd, "")
+    slots = comfy.block_stream.slot_count(model_config.unet_config.get("image_model"), load_device, offload_device)
+    model = model_config.get_model(new_sd, "", device=torch.device("cpu")) if slots else model_config.get_model(new_sd, "")
     ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
+    if slots:
+        if new_sd is sd:
+            container = model.diffusion_model.streamed_block_container
+            comfy.block_stream.index_file_weights(source_path, new_sd, container + ".", diffusion_model_prefix if temp_sd else "")
+        ModelPatcher = comfy.model_patcher.BlockStreamPatcher
     model_patcher = ModelPatcher(model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(new_sd))
     if not model_management.is_device_cpu(offload_device):
         model.to(offload_device)
-    model.load_model_weights(new_sd, "", assign=model_patcher.is_dynamic())
+    model.load_model_weights(new_sd, "", assign=bool(slots) or model_patcher.is_dynamic())
+    if slots:
+        comfy.block_stream.configure(model, slots)
     left_over = sd.keys()
     if len(left_over) > 0:
         logging.info("left over keys in diffusion model: {}".format(left_over))
@@ -2578,7 +2616,7 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
 
 def load_diffusion_model(unet_path, model_options={}, disable_dynamic=False):
     sd, metadata = comfy.utils.load_torch_file(unet_path, return_metadata=True)
-    model = load_diffusion_model_state_dict(sd, model_options=model_options, metadata=metadata, disable_dynamic=disable_dynamic)
+    model = load_diffusion_model_state_dict(sd, model_options=model_options, metadata=metadata, disable_dynamic=disable_dynamic, source_path=unet_path)
     if model is None:
         logging.error("ERROR UNSUPPORTED DIFFUSION MODEL {}".format(unet_path))
         raise RuntimeError("ERROR: Could not detect model type of: {}\n{}".format(unet_path, model_detection_error_hint(unet_path, sd)))

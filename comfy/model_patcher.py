@@ -1154,6 +1154,9 @@ class ModelPatcher:
         self.inject_model()
         return self.model
 
+    def _move_unpatched_model(self, device_to):
+        self.model.to(device_to)
+
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         self.eject_model()
         if unpatch_weights:
@@ -1180,7 +1183,7 @@ class ModelPatcher:
             self.backup.clear()
 
             if device_to is not None:
-                self.model.to(device_to)
+                self._move_unpatched_model(device_to)
                 self.model.device = device_to
             self.model.model_loaded_weight_memory = 0
             self.model.model_offload_buffer_memory = 0
@@ -1708,6 +1711,11 @@ class ModelPatcher:
             comfy.utils.copy_to_param(self.model, key, out_weight)
         else:
             set_func(out_weight, inplace_update=True, seed=comfy.utils.string_to_seed(key))
+            owner, name = comfy.utils.resolve_attr(self.model, key)
+            if name in getattr(owner, "_stream_readonly_weights", ()):
+                # The hook cache is reapplied by copy_to_param. It needs the
+                # resulting packed codes and scales, not the float work tensor.
+                out_weight = comfy.utils.get_attr(self.model, key)
         if self.hook_mode == comfy.hooks.EnumHookMode.MaxSpeed:
             # TODO: disable caching if not enough system RAM to do so
             target_device = self.offload_device
@@ -1786,6 +1794,55 @@ class ModelPatcher:
     def __del__(self):
         self.unpin_all_weights()
         self.detach(unpatch_all=False)
+
+class BlockStreamPatcher(ModelPatcher):
+    """Use Comfy's low-VRAM patch functions, with host pinning owned by the ring."""
+
+    def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
+        super().load(device_to, lowvram_model_memory=1, force_patch_weights=force_patch_weights, full_load=False)
+
+    def pin_weight_to_device(self, key):
+        # Pinning each canonical weight here would pin the entire checkpoint.
+        pass
+
+    def _move_unpatched_model(self, device_to):
+        if torch.device(device_to).type != "cpu":
+            return super()._move_unpatched_model(device_to)
+        # The ring has already restored canonical host tensors. A whole-model
+        # .to(cpu) enters quantized _apply and clones inference parameters even
+        # on CPU, traversing several GiB of mapped weights during /free.
+        moved = {}
+        for module in self.model.modules():
+            for table in (module._parameters, module._buffers):
+                for name, tensor in table.items():
+                    if tensor is None or tensor.device.type == "cpu":
+                        continue
+                    identity = id(tensor)
+                    if identity not in moved:
+                        with torch.no_grad():
+                            value = tensor.to(device_to)
+                            if isinstance(tensor, torch.nn.Parameter):
+                                value = torch.nn.Parameter(value, requires_grad=tensor.requires_grad)
+                                if tensor.grad is not None:
+                                    value.grad = tensor.grad.to(device_to)
+                        moved[identity] = value
+                    table[name] = moved[identity]
+
+    def get_free_memory(self, device):
+        free = super().get_free_memory(device)
+        if device == self.load_device:
+            from comfy.block_stream import pending_reserve
+            dm = self.model.diffusion_model
+            free -= pending_reserve(getattr(dm, dm.streamed_block_container), device)
+        return max(0, free)
+
+    def apply_hooks(self, hooks, transformer_options=None, force_apply=False):
+        # Hook patches can update the mapped CPU storage in place. Stage that
+        # live version rather than rereading the original bytes from disk.
+        dm = self.model.diffusion_model
+        getattr(dm, dm.streamed_block_container).stream_file_reads = not (hooks or self.patches or self.weight_inplace_update)
+        return super().apply_hooks(hooks, transformer_options, force_apply)
+
 
 class ModelPatcherDynamic(ModelPatcher):
 
@@ -1869,6 +1926,15 @@ class ModelPatcherDynamic(ModelPatcher):
 
     def set_in_use_by_current_prompt(self, in_use):
         self.model.dynamic_pins[self.load_device]["current_prompt"] = in_use
+
+    def _prioritize_vbar(self, vbar):
+        vbar.prioritize()
+        limit = self.get_attachment("vbar_residency_limit_bytes")
+        if limit is not None and limit < vbar.max_size:
+            # AIMDO resets watermark limits between nodes. Reapply on each load.
+            vbar.set_watermark_limit(limit)
+            if vbar.get_watermark() * (32 << 20) > limit:
+                vbar.set_watermark(limit)
 
     def _vbar_get(self, create=False):
         if self.load_device == torch.device("cpu"):
@@ -1981,7 +2047,7 @@ class ModelPatcherDynamic(ModelPatcher):
             pin_state["failed"] = False
             pin_state["active"] = True
             if vbar is not None:
-                vbar.prioritize()
+                self._prioritize_vbar(vbar)
 
             loading = self._load_list(for_dynamic=True, default_device=device_to)
             loading.sort()
