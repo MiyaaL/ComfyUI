@@ -3,9 +3,22 @@ import torch
 from typing import Tuple, Optional
 from einops import rearrange
 import torch.nn.functional as F
+import collections
+import hashlib
+import itertools
+import logging
 import math
+import os
+import comfy_kitchen
 from .model import WanModel, sinusoidal_embedding_1d
-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.block_stream import block_sequence
+from comfy.ldm.modules.attention import (
+    AttentionTensorContainer,
+    COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE,
+    ComfyAttention,
+    attention_comfy_kitchen_int8,
+    optimized_attention,
+)
 import comfy.model_management
 
 class CausalConv1d(nn.Module):
@@ -406,6 +419,7 @@ class AnimateWanModel(WanModel):
     r"""
     Wan diffusion backbone supporting both text-to-video and image-to-video.
     """
+    streamed_block_container = "blocks"
 
     def __init__(self,
                  model_type='animate',
@@ -452,6 +466,27 @@ class AnimateWanModel(WanModel):
             num_heads=4,
             device=device, dtype=dtype, operations=operations
         )
+        self._motion_vec_cache = collections.OrderedDict()
+
+    def _motion_vec_cache_key(self, face_pixel_values, target_t, out_dtype):
+        # Row + column FP32 projections catch pixel edits, spatial shifts, and frame order changes
+        # without allocating an FP32 copy of the full [b, c, T, h, w] face tensor.
+        row_sum = face_pixel_values.sum(dim=-1, dtype=torch.float32)
+        col_sum = face_pixel_values.sum(dim=-2, dtype=torch.float32)
+        sig = torch.cat([row_sum.reshape(-1), col_sum.reshape(-1)]).detach().cpu().contiguous()
+        digest = hashlib.blake2b(sig.numpy().tobytes(), digest_size=16).digest()
+        enc_sig = tuple(
+            (id(p), -1 if p.is_inference() else p._version, getattr(p, "_qdata", p).data_ptr())
+            for p in itertools.chain(self.motion_encoder.parameters(), self.face_encoder.parameters())
+        )
+        return (
+            tuple(face_pixel_values.shape),
+            face_pixel_values.dtype,
+            target_t,
+            out_dtype,
+            digest,
+            enc_sig,
+        )
 
     def after_patch_embedding(self, x, pose_latents, face_pixel_values):
         if pose_latents is not None:
@@ -460,6 +495,19 @@ class AnimateWanModel(WanModel):
 
         if face_pixel_values is None:
             return x, None
+
+        use_cache = (
+            os.environ.get("COMFY_WAN_ANIMATE_MOTION_CACHE", "1") != "0"
+            and not comfy.model_management.in_training
+            and not torch.is_grad_enabled()
+        )
+        cache_key = None
+        if use_cache:
+            cache_key = self._motion_vec_cache_key(face_pixel_values, x.shape[2], x.dtype)
+            cached = self._motion_vec_cache.get(cache_key)
+            if cached is not None:
+                self._motion_vec_cache.move_to_end(cache_key)
+                return x, cached.to(device=x.device)
 
         b, c, T, h, w = face_pixel_values.shape
         face_pixel_values = rearrange(face_pixel_values, "b c t h w -> (b t) c h w")
@@ -483,7 +531,47 @@ class AnimateWanModel(WanModel):
             motion_vec = torch.cat([motion_vec, pad], dim=1)
         else:
             motion_vec = motion_vec[:, :x.shape[2]]
+
+        if use_cache and cache_key is not None:
+            self._motion_vec_cache[cache_key] = motion_vec.detach().cpu()
+            while len(self._motion_vec_cache) > 2:
+                self._motion_vec_cache.popitem(last=False)
         return x, motion_vec
+
+    def _configure_self_attention(self, device):
+        """Enable comfy_kitchen INT8 self-attention on AnimateWanModel blocks.
+
+        Configured lazily per forward because ComfyAttention._load_from_state_dict
+        resets self.function to None when no explicit checkpoint config is present.
+        Only touches block.self_attn.comfy_attention (never cross_attn or face_adapter),
+        respects explicit checkpoint/object-patched configs, and supports runtime
+        opt-out via COMFY_WAN_ANIMATE_INT8_ATTN=0.
+        """
+        want_int8 = (
+            os.environ.get("COMFY_WAN_ANIMATE_INT8_ATTN", "1") != "0"
+            and not comfy.model_management.in_training
+            and COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE
+            and (self.dim // self.num_heads) <= 256
+            and comfy_kitchen.int8_attention_is_available(device)
+        )
+        enabled = 0
+        for block in self.blocks:
+            self_attn = getattr(block, "self_attn", None)
+            attn = getattr(self_attn, "comfy_attention", None)
+            if attn is None or attn.config is not None:
+                continue
+            if want_int8:
+                if attn.function is None:
+                    attn.function = attention_comfy_kitchen_int8
+                    attn.method = "comfy_kitchen_int8"
+                    attn._wan_animate_auto_int8 = True
+                    enabled += 1
+            elif getattr(attn, "_wan_animate_auto_int8", False) and attn.function is attention_comfy_kitchen_int8:
+                attn.function = None
+                attn.method = None
+                attn._wan_animate_auto_int8 = False
+        if enabled:
+            logging.info("AnimateWanModel: enabled comfy_kitchen INT8 self-attention on %d blocks", enabled)
 
     def forward_orig(
         self,
@@ -534,25 +622,27 @@ class AnimateWanModel(WanModel):
         blocks_replace = patches_replace.get("dit", {})
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "double"
-        for i, block in enumerate(self.blocks):
-            transformer_options["block_index"] = i
-            if ("double_block", i) in blocks_replace:
-                def block_wrap(args):
-                    out = {}
-                    out["img"] = block(args["img"], context=args["txt"], e=args["vec"], freqs=args["pe"], context_img_len=context_img_len, transformer_options=args["transformer_options"])
-                    return out
-                out = blocks_replace[("double_block", i)]({"img": x, "txt": context, "vec": e0, "pe": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})
-                x = out["img"]
-            else:
-                x = block(x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
-
-            if "double_block" in patches:
-                for p in patches["double_block"]:
-                    out = p({"img": x, "x": x_input, "vec": e, "block_index": i, "img_offset": img_offset, "transformer_options": transformer_options})
+        self._configure_self_attention(x.device)
+        with block_sequence(self.blocks, x.device, transformer_options, dtype=x.dtype, malloc_scope="block") as sequence:
+            for i, block in sequence:
+                transformer_options["block_index"] = i
+                if ("double_block", i) in blocks_replace:
+                    def block_wrap(args):
+                        out = {}
+                        out["img"] = block(args["img"], context=args["txt"], e=args["vec"], freqs=args["pe"], context_img_len=context_img_len, transformer_options=args["transformer_options"])
+                        return out
+                    out = blocks_replace[("double_block", i)]({"img": x, "txt": context, "vec": e0, "pe": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})
                     x = out["img"]
+                else:
+                    x = block(x, e=e0, freqs=freqs, context=context, context_img_len=context_img_len, transformer_options=transformer_options)
 
-            if i % 5 == 0 and motion_vec is not None:
-                x = x + self.face_adapter.fuser_blocks[i // 5](x, motion_vec)
+                if "double_block" in patches:
+                    for p in patches["double_block"]:
+                        out = p({"img": x, "x": x_input, "vec": e, "block_index": i, "img_offset": img_offset, "transformer_options": transformer_options})
+                        x = out["img"]
+
+                if i % 5 == 0 and motion_vec is not None:
+                    x = x + self.face_adapter.fuser_blocks[i // 5](x, motion_vec)
 
         # head
         x = self.head(x, e)

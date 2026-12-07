@@ -210,7 +210,8 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
         injections = manager.create_injections(new_modelpatcher.model)
 
         if manager.get_hook_count() > 0:
-            new_modelpatcher.set_injections("bypass_lora", injections)
+            existing_injections = new_modelpatcher.get_injections("bypass_lora") or []
+            new_modelpatcher.set_injections("bypass_lora", list(existing_injections) + list(injections))
     else:
         new_modelpatcher = None
 
@@ -233,7 +234,8 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
 
         clip_injections = clip_manager.create_injections(new_clip.cond_stage_model)
         if clip_manager.get_hook_count() > 0:
-            new_clip.patcher.set_injections("bypass_lora", clip_injections)
+            existing_clip_injections = new_clip.patcher.get_injections("bypass_lora") or []
+            new_clip.patcher.set_injections("bypass_lora", list(existing_clip_injections) + list(clip_injections))
     else:
         new_clip = None
 
@@ -2446,7 +2448,7 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
 
     if output_model:
         offload_device = model_options.get("offload_device", model_management.unet_offload_device())
-        slots = comfy.block_stream.slot_count(model_config.unet_config.get("image_model"), load_device, offload_device)
+        slots = comfy.block_stream.slot_count(comfy.block_stream.model_family(model_config.unet_config), load_device, offload_device)
         inital_load_device = torch.device("cpu") if slots else model_management.unet_inital_load_device(parameters, unet_dtype)
         model = model_config.get_model(sd, diffusion_model_prefix, device=inital_load_device)
         ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
@@ -2595,7 +2597,7 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
     if model_options.get("fp8_optimizations", False):
         model_config.optimizations["fp8"] = True
 
-    slots = comfy.block_stream.slot_count(model_config.unet_config.get("image_model"), load_device, offload_device)
+    slots = comfy.block_stream.slot_count(comfy.block_stream.model_family(model_config.unet_config), load_device, offload_device)
     model = model_config.get_model(new_sd, "", device=torch.device("cpu")) if slots else model_config.get_model(new_sd, "")
     ModelPatcher = comfy.model_patcher.ModelPatcher if disable_dynamic else comfy.model_patcher.CoreModelPatcher
     if slots:

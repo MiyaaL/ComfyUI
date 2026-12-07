@@ -1,8 +1,11 @@
 # https://github.com/huggingface/diffusers (Apache 2.0) Qwen-Image 2.1
 import contextlib
+import logging
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import comfy_kitchen
 
 import comfy.memory_management
 import comfy.model_management
@@ -14,7 +17,13 @@ import comfy.rmsnorm
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.ldm.modules.attention import (
+    AttentionTensorContainer,
+    COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE,
+    ComfyAttention,
+    attention_comfy_kitchen_int8,
+    optimized_attention,
+)
 from comfy.ldm.wan.model_animate2 import PoseBranchCache, quantize_cache
 
 
@@ -210,7 +219,8 @@ def block_causal_attention(segments, transformer_options={}, cache=None, block_i
             value = AttentionTensorContainer(v[:, :end].flatten(2))
             if i == len(segments) - 1:
                 del q, k, v
-            outs.append(optimized_attention(query, key, value, heads, mask=mask, transformer_options=transformer_options, preferred_attention=preferred_attention))
+            seg_preferred = preferred_attention if mask is None else None
+            outs.append(optimized_attention(query, key, value, heads, mask=mask, transformer_options=transformer_options, preferred_attention=seg_preferred))
         return torch.cat(outs, dim=1) if len(outs) > 1 else outs[0]
     return attn
 
@@ -323,6 +333,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         super().__init__()
         self.dtype = dtype
         self.out_channels = out_channels
+        self.attention_head_dim = attention_head_dim
         self.inner_dim = num_attention_heads * attention_head_dim
 
         self.pe_embedder = EmbedND(dim=attention_head_dim, theta=10000, axes_dim=list(axes_dims_rope))
@@ -416,6 +427,40 @@ class QwenImage21Transformer2DModel(nn.Module):
         pe = self.pe_embedder(torch.cat(ids, dim=0).unsqueeze(0)).transpose(1, 2).contiguous()
         return torch.cat(parts, dim=1), pe, segments
 
+    def _configure_self_attention(self, device):
+        """Enable comfy_kitchen INT8 self-attention on QwenImage21Transformer2DModel blocks.
+
+        Configured lazily per forward because ComfyAttention._load_from_state_dict
+        resets self.function to None when no explicit checkpoint config is present.
+        Only touches block.attn.comfy_attention, respects explicit checkpoint/object-patched
+        configs, and supports runtime opt-out via COMFY_QWEN21_INT8_ATTN=0.
+        """
+        want_int8 = (
+            os.environ.get("COMFY_QWEN21_INT8_ATTN", "1") != "0"
+            and not comfy.model_management.in_training
+            and COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE
+            and getattr(self, "attention_head_dim", 128) <= 256
+            and comfy_kitchen.int8_attention_is_available(device)
+        )
+        enabled = 0
+        for block in self.transformer_blocks:
+            attn_mod = getattr(block, "attn", None)
+            attn = getattr(attn_mod, "comfy_attention", None)
+            if attn is None or attn.config is not None:
+                continue
+            if want_int8:
+                if attn.function is None:
+                    attn.function = attention_comfy_kitchen_int8
+                    attn.method = "comfy_kitchen_int8"
+                    attn._qwen21_auto_int8 = True
+                    enabled += 1
+            elif getattr(attn, "_qwen21_auto_int8", False) and attn.function is attention_comfy_kitchen_int8:
+                attn.function = None
+                attn.method = None
+                attn._qwen21_auto_int8 = False
+        if enabled:
+            logging.info("QwenImage21Transformer2DModel: enabled comfy_kitchen INT8 self-attention on %d blocks", enabled)
+
     def forward(self, x, timestep, context, ref_latents=None, image_slots=None, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
             self._forward,
@@ -465,6 +510,7 @@ class QwenImage21Transformer2DModel(nn.Module):
 
         transformer_options["total_blocks"] = len(self.transformer_blocks)
         transformer_options["block_type"] = "single"
+        self._configure_self_attention(x.device)
         units = [(block, *(slot[i] for slot in cache.slots)) for i, block in enumerate(self.transformer_blocks)] if isinstance(cache, PrefixCache) else list(self.transformer_blocks)
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(units, x.device, transformer_options)
         comfy.model_prefetch.malloc_graph_begin(x.device)

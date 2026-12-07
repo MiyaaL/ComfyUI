@@ -21,14 +21,32 @@ from comfy.utils import safetensors_header
 _current_stage = ContextVar("block_stream_stage", default=None)
 
 
+_AUTO_MAX_VRAM = {
+    "moss_image": 8 * 1024 ** 3,
+    "minimax_h3": 12 * 1024 ** 3,
+    "minimax_h3_image": 12 * 1024 ** 3,
+    "wan2.2_animate": 12 * 1024 ** 3,
+}
+
+
+def model_family(unet_config):
+    if not unet_config:
+        return None
+    image_model = unet_config.get("image_model")
+    if image_model == "wan2.1" and unet_config.get("model_type") == "animate":
+        return "wan2.2_animate"
+    return image_model
+
+
 def slot_count(image_model, device, offload_device):
-    if (image_model not in ("moss_image", "minimax_h3", "minimax_h3_image")
+    max_auto_vram = _AUTO_MAX_VRAM.get(image_model)
+    if (max_auto_vram is None
             or device.type != "cuda" or offload_device.type != "cpu"
             or model_management.in_training):
         return 0
     setting = os.environ.get("COMFY_BLOCK_STREAM_SLOTS", "auto")
     if setting == "auto":
-        return 2 if model_management.get_total_memory(device) <= 8 * 1024 ** 3 else 0
+        return 2 if model_management.get_total_memory(device) <= max_auto_vram else 0
     if setting not in ("0", "1", "2"):
         raise ValueError("COMFY_BLOCK_STREAM_SLOTS must be auto, 0, 1 or 2")
     return int(setting)
@@ -52,7 +70,7 @@ def configure_vae_residency(patcher, model_size):
         return
     model = patcher.model
     limit = _residency_limit(model, patcher.load_device, patcher.offload_device, "COMFY_BLOCK_STREAM_VAE_MIB", 768)
-    if not limit or (model.block_stream_family == "moss_image" and model_size <= limit):
+    if not limit or (model.block_stream_family in ("moss_image", "wan2.2_animate") and model_size <= limit):
         return
     patcher.set_attachments("vbar_residency_limit_bytes", limit)
     logging.info("%s VAE VBAR residency limit: %d MiB", type(model).__name__, limit // 1024 ** 2)
@@ -265,14 +283,14 @@ class _Slot:
         self.used = False
 
     @torch.inference_mode()
-    def fill(self, tensors, size, transfer, file_reads, staging="file"):
+    def fill(self, tensors, size, transfer, file_reads, staging="file", skip_file_reads=()):
         if self.used:
             # The CPU may refill the host slot as soon as its previous DMA ends.
             self.ready.synchronize()
         views = memory.interpret_gathered_like(tensors, self.host)
-        for source, dest in zip(tensors, views):
+        for idx, (source, dest) in enumerate(zip(tensors, views)):
             raw = getattr(source, "_qdata", source)
-            if file_reads and not raw.is_inference():
+            if file_reads and idx not in skip_file_reads and not raw.is_inference():
                 storage = raw.untyped_storage()
                 version = getattr(storage, "_comfy_stream_file_version", None)
                 if version == raw._version:
@@ -385,18 +403,40 @@ def _stream(blocks, device, slots, ring):
     ring.reserve(max(sizes), min(slots, len(blocks)))
     count = len(ring.slots)
     file_reads = getattr(blocks, "stream_file_reads", True)
+    live_copy_keys = getattr(blocks, "stream_live_copy_keys", ())
+    if live_copy_keys:
+        skip_indices = [
+            frozenset(idx for idx, (table, name, _) in enumerate(items) if (id(table), name) in live_copy_keys)
+            for items in bindings
+        ]
+    else:
+        skip_indices = [() for _ in bindings]
     staging = weight_staging() if file_reads else "file"
-    if not getattr(blocks, "stream_staging_logged", False):
-        blocks.stream_staging_logged = True
-        logging.info("Block weight streaming: %d block(s), %d slot(s), staging=%s",
-                     len(blocks), count, staging)
+    staging_sig = (count, staging, len(live_copy_keys))
+    if getattr(blocks, "stream_staging_logged", None) != staging_sig:
+        blocks.stream_staging_logged = staging_sig
+        if live_copy_keys:
+            logging.info("Block weight streaming: %d block(s), %d slot(s), staging=%s (%d live-copy tensor(s))",
+                         len(blocks), count, staging, len(live_copy_keys))
+        else:
+            logging.info("Block weight streaming: %d block(s), %d slot(s), staging=%s",
+                         len(blocks), count, staging)
     blocks.stream_weight_reserve = ring.capacity * count
-    read_ahead = _MappedReadAhead.create(tensors) if staging == "mapped" else None
+    if staging == "mapped":
+        read_ahead_groups = (
+            [[t for idx, t in enumerate(group) if idx not in skip] for group, skip in zip(tensors, skip_indices)]
+            if live_copy_keys else tensors
+        )
+        read_ahead = _MappedReadAhead.create(read_ahead_groups)
+    else:
+        read_ahead = None
 
     def stage(i):
         if read_ahead is not None:
             read_ahead.advance(i)
-        return ring.slots[i % count].fill(tensors[i], sizes[i], ring.transfer, file_reads, staging)
+        return ring.slots[i % count].fill(
+            tensors[i], sizes[i], ring.transfer, file_reads, staging, skip_file_reads=skip_indices[i],
+        )
 
     def submit(i):
         return ring.pool.submit(stage, i)

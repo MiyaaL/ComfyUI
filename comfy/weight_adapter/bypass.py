@@ -178,6 +178,59 @@ class BypassForwardHook:
 
         # Default bypass: g(f(x) + h(x, f(x)))
         base_out = self.original_forward(x, *args, **kwargs)
+        if (
+            isinstance(self.adapter, LoRAAdapter)
+            and not comfy.model_management.in_training
+            and not getattr(self.adapter, "is_conv", False)
+            and not x.requires_grad
+            and not base_out.requires_grad
+            and type(self.adapter).g is WeightAdapterBase.g
+            and type(base_out) is torch.Tensor
+            and x.dtype == base_out.dtype
+            and base_out.is_contiguous()
+            and not (base_out.is_inference() and not torch.is_inference_mode_enabled())
+        ):
+            v = self.adapter.weights
+            up, down, alpha, mid = v[0], v[1], v[2], v[3]
+            if (
+                mid is None
+                and isinstance(up, torch.Tensor)
+                and isinstance(down, torch.Tensor)
+                and up.ndim == 2
+                and down.ndim == 2
+                and up.shape[0] == base_out.shape[-1]
+                and down.shape[1] == x.shape[-1]
+            ):
+                rank = down.shape[0]
+                multiplier = getattr(self.adapter, "multiplier", 1.0)
+                if alpha is None:
+                    scale = float(multiplier)
+                elif isinstance(alpha, torch.Tensor):
+                    scale = (alpha / rank) * multiplier
+                else:
+                    scale = (float(alpha) / rank) * float(multiplier)
+                if not isinstance(scale, torch.Tensor) and scale == 0.0:
+                    return base_out
+                down_w = (
+                    down
+                    if (down.device == x.device and down.dtype == x.dtype)
+                    else down.to(device=x.device, dtype=x.dtype)
+                )
+                up_t = (
+                    up
+                    if (up.device == x.device and up.dtype == x.dtype)
+                    else up.to(device=x.device, dtype=x.dtype)
+                ).t()
+                hidden = torch.nn.functional.linear(x, down_w)
+                hidden_2d = hidden.reshape(-1, rank)
+                out_2d = base_out.view(-1, base_out.shape[-1])
+                if hidden_2d.shape[0] == out_2d.shape[0]:
+                    if isinstance(scale, torch.Tensor):
+                        hidden_2d.mul_(scale.to(device=hidden_2d.device, dtype=hidden_2d.dtype))
+                        out_2d.addmm_(hidden_2d, up_t)
+                    else:
+                        out_2d.addmm_(hidden_2d, up_t, beta=1.0, alpha=scale)
+                    return base_out
         h_out = self.adapter.h(x, base_out)
         return self.adapter.g(base_out + h_out)
 
@@ -275,14 +328,13 @@ class BypassForwardHook:
             return  # Not injected
 
         successor = None
-        if hasattr(self.module, "_streamed_bypass_weights"):
-            # Patcher injections may eject in insertion order even when forwards are nested.
-            hook = getattr(self.module.forward, "__self__", None)
-            while isinstance(hook, BypassForwardHook) and hook is not self:
-                if hook.original_forward == self._bypass_forward:
-                    successor = hook
-                    break
-                hook = getattr(hook.original_forward, "__self__", None)
+        # Patcher injections may eject in insertion order even when forwards are nested.
+        hook = getattr(self.module.forward, "__self__", None)
+        while isinstance(hook, BypassForwardHook) and hook is not self:
+            if hook.original_forward == self._bypass_forward:
+                successor = hook
+                break
+            hook = getattr(hook.original_forward, "__self__", None)
         if self.stream_weights:
             active = getattr(self.module, "_streamed_bypass_weights", {})
             active.pop(self, None)

@@ -430,6 +430,7 @@ def count_cache_layers(model):
 
 
 class WanVAE(nn.Module):
+    block_stream_family = "wan2.2_animate"
 
     def __init__(self,
                  dim=128,

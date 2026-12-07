@@ -1070,6 +1070,14 @@ def _input_act_weight(x, input_act, act_weight, act_eps):
         yield act_weight, act_eps
 
 
+def _eager_input_act_prepared(x, input_act, act_weight=None, act_eps=0.0):
+    if input_act is None:
+        return x
+    if input_act == "rms_norm":
+        return comfy.rmsnorm.rms_norm(x, act_weight, act_eps)
+    return INPUT_ACT_EAGER[input_act](x)
+
+
 def _eager_input_act(x, input_act, act_weight=None, act_eps=0.0):
     if input_act is None:
         return x
@@ -1162,6 +1170,126 @@ class CombinedLinear:
                                                residual, residual_scale)
 
 
+def _extract_bypass_hooks(linear):
+    """Return additive BypassForwardHooks (innermost -> outermost) when linear.forward
+    is purely a stack of linear additive bypass hooks wrapping the module's native
+    forward, with no PyTorch forward hooks and no underlying comfy_force_forward.
+    """
+    if getattr(linear, "_forward_hooks", None) or getattr(linear, "_forward_pre_hooks", None):
+        return None
+    from comfy.weight_adapter.base import WeightAdapterBase, WeightAdapterTrainBase
+    from comfy.weight_adapter.bypass import BypassForwardHook
+
+    hooks = []
+    fn = linear.forward
+    while True:
+        owner = getattr(fn, "__self__", None)
+        if not isinstance(owner, BypassForwardHook) or fn != owner._bypass_forward:
+            break
+        hooks.append(owner)
+        fn = owner.original_forward
+    if not hooks:
+        return None
+    if hooks[-1].original_force_forward:
+        return None
+    if getattr(fn, "__self__", None) is not linear or getattr(fn, "__func__", None) is not type(linear).forward:
+        return None
+
+    hooks.reverse()
+    for hook in hooks:
+        adapter = hook.adapter
+        adapter_type = type(adapter)
+        if not (adapter_type.bypass_forward is WeightAdapterBase.bypass_forward
+                or adapter_type.bypass_forward is WeightAdapterTrainBase.bypass_forward):
+            return None
+        if not (adapter_type.g is WeightAdapterBase.g
+                or adapter_type.g is WeightAdapterTrainBase.g):
+            return None
+        if getattr(adapter, "is_conv", False):
+            return None
+    return hooks
+
+
+def _prepare_bypass_runners(bypass_hooks, in_features, out_features, device, dtype, out_dtype):
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    runners = []
+    for hook in bypass_hooks:
+        adapter = hook.adapter
+        if isinstance(adapter, LoRAAdapter) and dtype == out_dtype:
+            v = adapter.weights
+            up, down, alpha, mid = v[0], v[1], v[2], v[3]
+            if (mid is None and isinstance(up, torch.Tensor) and isinstance(down, torch.Tensor)
+                    and up.ndim == 2 and down.ndim == 2
+                    and up.shape[0] == out_features and down.shape[1] == in_features):
+                rank = down.shape[0]
+                multiplier = getattr(adapter, "multiplier", 1.0)
+                if alpha is None:
+                    scale = float(multiplier)
+                elif isinstance(alpha, torch.Tensor):
+                    scale = (alpha / rank) * multiplier
+                else:
+                    scale = (float(alpha) / rank) * float(multiplier)
+                if not isinstance(scale, torch.Tensor) and scale == 0.0:
+                    continue
+                up_t = up.to(device=device, dtype=dtype).t()
+                down_w = down.to(device=device, dtype=dtype)
+                if isinstance(scale, torch.Tensor):
+                    scale = scale.to(device=device, dtype=dtype)
+                runners.append(("lora", down_w, up_t, scale))
+                continue
+        runners.append(("generic", adapter))
+    return runners
+
+
+def _apply_bypass_hooks_chunked(out, x, bypass_hooks, input_act, act_weight, act_eps):
+    """Apply additive bypass adapters in bounded row chunks into ``out`` in place,
+    avoiding full materialization of ``act(x)`` (e.g. [M, 13824] GELU for Wan FFN).
+    """
+    in_features = x.shape[-1] // 2 if input_act in ("swiglu", "situ") else x.shape[-1]
+    out_features = out.shape[-1]
+    runners = _prepare_bypass_runners(bypass_hooks, in_features, out_features, x.device, x.dtype, out.dtype)
+    if not runners:
+        return out
+    if not out.is_contiguous():
+        out = out.contiguous()
+
+    row_bytes = max(1, x.shape[-1] * x.element_size())
+    chunk_rows = min(4096, max(256, ((128 << 20) // row_bytes // 256) * 256))
+
+    with _input_act_weight(x, input_act, act_weight, act_eps) as (act_weight_val, act_eps_val):
+        def _run_2d(x_2d, out_2d):
+            total_rows = x_2d.shape[0]
+            for start in range(0, total_rows, chunk_rows):
+                end = min(start + chunk_rows, total_rows)
+                x_chunk = x_2d[start:end]
+                act_chunk = _eager_input_act_prepared(x_chunk, input_act, act_weight_val, act_eps_val)
+                out_chunk = out_2d[start:end]
+                for runner in runners:
+                    if runner[0] == "lora":
+                        _, down_w, up_t, scale = runner
+                        hidden = torch.nn.functional.linear(act_chunk, down_w)
+                        if isinstance(scale, torch.Tensor):
+                            hidden.mul_(scale)
+                            out_chunk.addmm_(hidden, up_t)
+                        else:
+                            out_chunk.addmm_(hidden, up_t, beta=1.0, alpha=scale)
+                    else:
+                        out_chunk.add_(runner[1].h(act_chunk, out_chunk))
+
+        if x.ndim == 1:
+            _run_2d(x.unsqueeze(0), out.unsqueeze(0))
+        elif x.ndim == 2:
+            _run_2d(x, out)
+        else:
+            try:
+                _run_2d(x.view(-1, x.shape[-1]), out.view(-1, out_features))
+            except RuntimeError:
+                for idx in torch.ndindex(x.shape[:-2]):
+                    _run_2d(x[idx], out[idx])
+    return out
+
+
 def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                      residual=None, residual_scale=None):
     if isinstance(linear, CombinedLinear):
@@ -1169,21 +1297,59 @@ def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
     run_every_op()
     weight = linear.weight
     quantized = isinstance(weight, QuantizedTensor)
-    if (comfy.model_management.in_training or getattr(linear, "comfy_force_forward", False) or getattr(linear, "_full_precision_mm", False)
+    force_forward = getattr(linear, "comfy_force_forward", False)
+    bypass_hooks = None
+    if (force_forward and quantized and not comfy.model_management.in_training
+            and not x.requires_grad
+            and not getattr(linear, "_full_precision_mm", False)
+            and not getattr(linear, "comfy_force_cast_weights", False)
+            and getattr(linear, "pre_quant_scale", None) is None):
+        bypass_hooks = _extract_bypass_hooks(linear)
+
+    if (comfy.model_management.in_training
+            or (force_forward and not bypass_hooks)
+            or getattr(linear, "_full_precision_mm", False)
             or not (quantized or _fp16_linear_wanted(x))):
         out = linear(_eager_input_act(x, input_act, act_weight, act_eps))
         return _linear_residual(out, residual, residual_scale)
 
-    with CastBiasWeightContext(linear, x, offloadable=True,
-                               compute_dtype=x.dtype if quantized else None,
-                               want_requant=quantized) as (weight, bias):
+    if quantized and not getattr(linear, "weight_function", ()):
+        cast_ctx = CastBiasWeightContext(
+            linear,
+            input=None,
+            dtype=weight.dtype,
+            device=x.device,
+            bias_dtype=x.dtype,
+            offloadable=True,
+            compute_dtype=x.dtype,
+            want_requant=True,
+        )
+    else:
+        cast_ctx = CastBiasWeightContext(
+            linear,
+            x,
+            offloadable=True,
+            compute_dtype=x.dtype if quantized else None,
+            want_requant=quantized,
+        )
+
+    out = NotImplemented
+    with cast_ctx as (weight, bias):
         if not quantized:
             return linear_input_act_(x, weight, bias, input_act, act_weight, act_eps,
                                      residual, residual_scale)
+        if isinstance(weight, QuantizedTensor) and weight.dtype != x.dtype:
+            weight = weight.to(dtype=x.dtype)
+        base_residual = None if bypass_hooks else residual
+        base_residual_scale = None if bypass_hooks else residual_scale
         out = _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
-                                              residual, residual_scale)
-        if out is not NotImplemented:
-            return out
+                                              base_residual, base_residual_scale)
+
+    if out is not NotImplemented:
+        if bypass_hooks:
+            out = _apply_bypass_hooks_chunked(out, x, bypass_hooks, input_act, act_weight, act_eps)
+            out = _linear_residual(out, residual, residual_scale)
+        return out
 
     # A tensor-level fallback cannot replace module-owned input processing.
     out = linear(_eager_input_act(x, input_act, act_weight, act_eps))

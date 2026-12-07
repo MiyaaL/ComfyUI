@@ -1836,12 +1836,45 @@ class BlockStreamPatcher(ModelPatcher):
             free -= pending_reserve(getattr(dm, dm.streamed_block_container), device)
         return max(0, free)
 
-    def apply_hooks(self, hooks, transformer_options=None, force_apply=False):
-        # Hook patches can update the mapped CPU storage in place. Stage that
-        # live version rather than rereading the original bytes from disk.
+    def _update_stream_file_reads(self, hooks=None):
+        """Keep fast mapped/file staging for untouched block tensors while forcing
+        live CPU copies for any block parameter or buffer touched by hooks, patches,
+        or in-place updates.
+        """
         dm = self.model.diffusion_model
-        getattr(dm, dm.streamed_block_container).stream_file_reads = not (hooks or self.patches or self.weight_inplace_update)
-        return super().apply_hooks(hooks, transformer_options, force_apply)
+        container = dm.streamed_block_container
+        blocks = getattr(dm, container)
+        prefix = f"diffusion_model.{container}."
+        touched = set()
+        for source in (self.patches, self.backup, self.hook_backup):
+            for key in source:
+                if key.startswith(prefix):
+                    touched.add(key)
+        if hooks is not None:
+            for key in self.get_combined_hook_patches(hooks):
+                if key.startswith(prefix):
+                    touched.add(key)
+        live_copy_keys = set()
+        for key in touched:
+            try:
+                owner, name = comfy.utils.resolve_attr(self.model, key)
+            except AttributeError:
+                continue
+            if name in owner._parameters:
+                live_copy_keys.add((id(owner._parameters), name))
+            if name in owner._buffers:
+                live_copy_keys.add((id(owner._buffers), name))
+        blocks.stream_file_reads = True
+        blocks.stream_live_copy_keys = frozenset(live_copy_keys)
+
+    def apply_hooks(self, hooks, transformer_options=None, force_apply=False):
+        result = super().apply_hooks(hooks, transformer_options, force_apply)
+        self._update_stream_file_reads(hooks)
+        return result
+
+    def unpatch_model(self, device_to=None, unpatch_weights=True):
+        super().unpatch_model(device_to=device_to, unpatch_weights=unpatch_weights)
+        self._update_stream_file_reads(self.current_hooks)
 
 
 class ModelPatcherDynamic(ModelPatcher):
