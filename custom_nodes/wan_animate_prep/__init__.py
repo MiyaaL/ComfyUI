@@ -1173,12 +1173,18 @@ from .gen_faceswap import (
     WanGenShotPlanAndAnchors,
     WanRelayVSRUpscale,
 )
+from .streaming_faceswap import (
+    WanStreamGoldenFaceSwap,
+    WanStreamShotPlanAndAnchors,
+)
 
 NODE_CLASS_MAPPINGS = {
     "WanAnimateAutoPreprocess": WanAnimateAutoPreprocess,
     "WanAnimateReplaceFullVideo": WanAnimateReplaceFullVideo,
     "WanGenShotPlanAndAnchors": WanGenShotPlanAndAnchors,
     "WanRelayVSRUpscale": WanRelayVSRUpscale,
+    "WanStreamShotPlanAndAnchors": WanStreamShotPlanAndAnchors,
+    "WanStreamGoldenFaceSwap": WanStreamGoldenFaceSwap,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -1186,4 +1192,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "WanAnimateReplaceFullVideo": "Wan 2.2 Animate 全视频自动滑窗替换",
     "WanGenShotPlanAndAnchors": "Stage 1 · Qwen-Image 2.1 分镜原位换脸锚点生成",
     "WanRelayVSRUpscale": "Stage 3 · RelayVSR 2x 电影级细节超分",
+    "WanStreamShotPlanAndAnchors": "Stage 1 · 流式分镜扫描 + Qwen-Image 2.1 定妆锚点 (不限时长)",
+    "WanStreamGoldenFaceSwap": "Stage 2+3 · 全自动流式分段 Wan 2.2 + RelayVSR 2x 直写 MP4",
 }

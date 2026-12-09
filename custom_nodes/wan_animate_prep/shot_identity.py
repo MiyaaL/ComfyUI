@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 import cv2
 import numpy as np
@@ -559,11 +559,14 @@ def _hist_bhatt(h1: np.ndarray, h2: np.ndarray) -> float:
 
 
 def detect_shots(
-    frames_rgb: Sequence[np.ndarray],
+    frames_rgb: Iterable[np.ndarray],
     cut_threshold: float = 0.42,
     min_shot_frames: int = 6,
 ) -> list[tuple[int, int]]:
     """Fast CPU (<1 ms/frame) shot boundary & major lighting/appearance change detector.
+
+    Accepts any sequence or single-pass streaming iterable of RGB uint8 frames so
+    long videos can be scanned with O(1) frame RAM.
 
     Detects:
       1. Hard camera cuts via combined HSV Bhattacharyya distance, 64x36 grayscale L1 diff,
@@ -571,14 +574,8 @@ def detect_shots(
       2. Gradual major lighting / costume shifts relative to the shot's anchor histogram.
       3. Debounces 1-2 frame flash glitches and enforces `min_shot_frames`.
 
-    Returns contiguous `(start, end)` intervals covering `[0, len(frames_rgb))`.
+    Returns contiguous `(start, end)` intervals covering `[0, num_frames)`.
     """
-    n = len(frames_rgb)
-    if n == 0:
-        return []
-    if n == 1:
-        return [(0, 1)]
-
     min_len = max(1, int(min_shot_frames))
     thresh = float(cut_threshold)
 
@@ -593,6 +590,12 @@ def detect_shots(
         v_list.append(vh)
         gray_list.append(gr)
         lab_list.append(lm)
+
+    n = len(hs_list)
+    if n == 0:
+        return []
+    if n == 1:
+        return [(0, 1)]
 
     def _pair_dist(i: int, j: int) -> float:
         d_hs = _hist_bhatt(hs_list[i], hs_list[j])
