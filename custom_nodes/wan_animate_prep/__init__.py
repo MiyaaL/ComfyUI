@@ -775,16 +775,23 @@ class WanAnimateAutoPreprocess:
         smoothed_masks = temporal_smooth_masks_by_shot(
             raw_masks, keepouts, has_person, smooth_boxes, shots=shots
         )
+        del raw_masks, keepouts
 
-        # 8. Assemble output tensors (exact original frame count preserved)
-        pose_out = np.empty((n_frames, height, width, 3), dtype=np.float32)
-        face_out = np.empty((n_frames, 512, 512, 3), dtype=np.float32)
-        bg_out = np.empty((n_frames, height, width, 3), dtype=np.float32)
-        mask_out = np.empty((n_frames, height, width), dtype=np.float32)
-        soft_mask_out = np.empty((n_frames, height, width), dtype=np.float32)
+        # 8. Assemble output tensors (exact original frame count preserved).
+        # Use float16 for long videos (> ~200f @ 480p) to halve host RAM (~15 GB -> ~7.5 GB on 1000f);
+        # float16 has 10-bit mantissa (4x finer than 8-bit video pixels) and WanAnimateReplaceFullVideo
+        # upcasts only the active 77f window to float32.
+        use_compact_f16 = (n_frames * height * width) > 80_000_000
+        out_np_dtype = np.float16 if use_compact_f16 else np.float32
+        pose_out = np.empty((n_frames, height, width, 3), dtype=out_np_dtype)
+        face_out = np.empty((n_frames, 512, 512, 3), dtype=out_np_dtype)
+        bg_out = np.empty((n_frames, height, width, 3), dtype=out_np_dtype)
+        mask_out = np.empty((n_frames, height, width), dtype=out_np_dtype)
+        soft_mask_out = np.empty((n_frames, height, width), dtype=out_np_dtype)
 
         for idx in range(n_frames):
             frame = frames_rgb[idx]
+            frames_rgb[idx] = None
             pose = primary_poses[idx]
             box = smooth_boxes[idx]
 
@@ -796,6 +803,7 @@ class WanAnimateAutoPreprocess:
             face_rgb = crop_face_square(frame, box, out_size=512, pad_scale=float(face_crop_scale))
 
             sm = smoothed_masks[idx]
+            smoothed_masks[idx] = None
             if not has_person[idx] or not np.any(sm > 0.01):
                 mask_u8 = np.zeros((height, width), dtype=np.uint8)
                 soft_f = np.zeros((height, width), dtype=np.float32)
@@ -810,8 +818,9 @@ class WanAnimateAutoPreprocess:
             pose_out[idx] = pose_rgb * (1.0 / 255.0)
             face_out[idx] = face_rgb * (1.0 / 255.0)
             bg_out[idx] = bg_rgb * (1.0 / 255.0)
-            mask_out[idx] = (mask_u8 > 127).astype(np.float32)
+            mask_out[idx] = (mask_u8 > 127).astype(out_np_dtype)
             soft_mask_out[idx] = soft_f
+        del frames_rgb, smoothed_masks
 
         ref_tensor = torch.from_numpy(primary_shot_ref_rgb.astype(np.float32) * (1.0 / 255.0)).unsqueeze(0)
         shot_plan = {
@@ -1013,6 +1022,7 @@ class WanAnimateReplaceFullVideo:
                 pass
 
         decoder = nodes.VAEDecodeTiled() if use_tiled_vae else nodes.VAEDecode()
+        out_cpu_dtype = torch.float16 if (total_frames * height * width) > 80_000_000 else torch.float32
         shot_outputs: list[torch.Tensor] = []
         global_window_counter = 0
 
@@ -1034,7 +1044,7 @@ class WanAnimateReplaceFullVideo:
                     s_len,
                 )
                 src_for_pass = source_video if source_video is not None else background_video
-                shot_outputs.append(_resize_video_tensor_cpu(src_for_pass, s_start, s_end, width, height))
+                shot_outputs.append(_resize_video_tensor_cpu(src_for_pass, s_start, s_end, width, height).to(dtype=out_cpu_dtype))
                 continue
 
             shot_ref = s.get("ref_image", None)
@@ -1071,10 +1081,10 @@ class WanAnimateReplaceFullVideo:
                     prev_tail is not None,
                 )
 
-                pose_slice = slice_pad_within_shot(pose_video, w_start, w_wan_len, w_valid_len)
-                face_slice = slice_pad_within_shot(face_video, w_start, w_wan_len, w_valid_len)
-                bg_slice = slice_pad_within_shot(background_video, w_start, w_wan_len, w_valid_len)
-                mask_slice = slice_pad_within_shot(character_mask, w_start, w_wan_len, w_valid_len)
+                pose_slice = slice_pad_within_shot(pose_video, w_start, w_wan_len, w_valid_len).to(dtype=torch.float32)
+                face_slice = slice_pad_within_shot(face_video, w_start, w_wan_len, w_valid_len).to(dtype=torch.float32)
+                bg_slice = slice_pad_within_shot(background_video, w_start, w_wan_len, w_valid_len).to(dtype=torch.float32)
+                mask_slice = slice_pad_within_shot(character_mask, w_start, w_wan_len, w_valid_len).to(dtype=torch.float32)
 
                 cond_out = WanAnimateToVideo.execute(
                     positive,
@@ -1115,7 +1125,9 @@ class WanAnimateReplaceFullVideo:
                     (decoded,) = decoder.decode(vae, trimmed, tile_size=512, overlap=64, temporal_size=32, temporal_overlap=8)
                 else:
                     (decoded,) = decoder.decode(vae, trimmed)
-                decoded_cpu = decoded[:w_valid_len].detach().to("cpu", dtype=torch.float32)
+                decoded_f32 = decoded[:w_valid_len].detach().to("cpu", dtype=torch.float32)
+                prev_tail = decoded_f32[-eff_overlap:].clone()
+                decoded_cpu = decoded_f32.to(dtype=out_cpu_dtype) if out_cpu_dtype != torch.float32 else decoded_f32
 
                 if wi == 0:
                     shot_chunks.append(decoded_cpu)
@@ -1125,15 +1137,15 @@ class WanAnimateReplaceFullVideo:
                         prev_chunk = shot_chunks[-1].clone()
                         for bi in range(blend_n):
                             alpha = (bi + 1) / float(blend_n + 1)
-                            prev_chunk[-blend_n + bi] = (1.0 - alpha) * prev_chunk[-blend_n + bi] + alpha * decoded_cpu[bi]
+                            blended = (1.0 - alpha) * prev_chunk[-blend_n + bi].float() + alpha * decoded_f32[bi]
+                            prev_chunk[-blend_n + bi].copy_(blended)
                         shot_chunks[-1] = prev_chunk
                         if decoded_cpu.shape[0] > blend_n:
                             shot_chunks.append(decoded_cpu[blend_n:])
                     else:
                         shot_chunks.append(decoded_cpu)
 
-                prev_tail = decoded_cpu[-eff_overlap:].clone()
-                del pose_slice, face_slice, bg_slice, mask_slice, cond_out, w_pos, w_neg, w_latent, sampled_latent, trimmed, decoded
+                del pose_slice, face_slice, bg_slice, mask_slice, cond_out, w_pos, w_neg, w_latent, sampled_latent, trimmed, decoded, decoded_f32
 
             shot_video = torch.cat(shot_chunks, dim=0)[:s_len]
             shot_outputs.append(shot_video)

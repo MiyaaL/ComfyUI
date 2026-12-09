@@ -636,8 +636,9 @@ def _composite_preserve_outside_inplace(
     if src_len == 0 or msk_len == 0:
         return video_bhwc
 
-    if video_bhwc.device.type != "cpu" or video_bhwc.dtype != torch.float32 or not video_bhwc.is_contiguous():
-        video_bhwc = video_bhwc.detach().to("cpu", dtype=torch.float32).contiguous()
+    if video_bhwc.device.type != "cpu" or video_bhwc.dtype not in (torch.float32, torch.float16) or not video_bhwc.is_contiguous():
+        target_dtype = video_bhwc.dtype if video_bhwc.dtype in (torch.float32, torch.float16) else torch.float32
+        video_bhwc = video_bhwc.detach().to("cpu", dtype=target_dtype).contiguous()
 
     mh, mw = int(msk_t.shape[1]), int(msk_t.shape[2])
     feather_px = int(blend_feather)
@@ -863,7 +864,7 @@ class WanRelayVSRUpscale:
 
         for idx, (s, e) in enumerate(spans):
             model_management.throw_exception_if_processing_interrupted()
-            sub = images[s:e, :, :, :3]
+            sub = images[s:e, :, :, :3].to(dtype=torch.float32)
             pos_cond, empty_latent = RelayVSRConditioning.execute(model, sub)
             (sampled,) = ksampler.sample(
                 model=model,
@@ -883,13 +884,15 @@ class WanRelayVSRUpscale:
 
             if full_up is None:
                 out_h, out_w = int(dec_cpu.shape[1]), int(dec_cpu.shape[2])
-                full_up = torch.empty((total, out_h, out_w, 3), dtype=torch.float32)
+                up_dtype = torch.float16 if (total * out_h * out_w) > 250_000_000 else torch.float32
+                full_up = torch.empty((total, out_h, out_w, 3), dtype=up_dtype)
 
             ov = 0 if (idx == 0 or overlap == 0) else max(0, min(overlap, written - s, dec_n))
             if ov > 0:
                 for bi in range(ov):
                     alpha = (bi + 1) / float(ov + 1)
-                    full_up[s + bi].mul_(1.0 - alpha).add_(dec_cpu[bi], alpha=alpha)
+                    blended = full_up[s + bi].float().mul_(1.0 - alpha).add_(dec_cpu[bi], alpha=alpha)
+                    full_up[s + bi].copy_(blended)
             if dec_n > ov:
                 full_up[s + ov : s + dec_n].copy_(dec_cpu[ov:dec_n])
             written = max(written, s + dec_n)
