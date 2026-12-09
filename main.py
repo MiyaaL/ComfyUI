@@ -626,8 +626,8 @@ def start_comfyui(asyncio_loop=None):
     hook_breaker_ac10a0.restore_functions()
 
     if not args.cpu and not args.quick_test_for_ci:
-        import comfy.wan_kernel_build
-        comfy.wan_kernel_build.ensure_all_kernels()
+        from comfy.wan_kernel_build import ensure_all_kernels
+        ensure_all_kernels()
 
     cuda_malloc_warning()
     setup_database(asset_manager)

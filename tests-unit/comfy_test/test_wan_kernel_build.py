@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import sys
@@ -108,3 +109,15 @@ def test_ensure_all_kernels_ready_and_fast_warm_check():
     detected = wkb.detect_cuda_arch()
     if detected and detected[1] >= (8, 9):
         assert res["wan_sparse_attn"] and os.path.isfile(res["wan_sparse_attn"])
+
+
+def test_main_start_comfyui_does_not_shadow_comfy_global():
+    main_py = os.path.join(os.path.dirname(os.path.dirname(wkb.__file__)), "main.py")
+    with open(main_py, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=main_py)
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "start_comfyui")
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.Import):
+            for alias in sub.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                assert bound != "comfy", "local `import comfy.*` inside start_comfyui shadows module global `comfy`"
