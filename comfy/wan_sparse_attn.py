@@ -17,6 +17,7 @@ import comfy_kitchen
 import torch
 from comfy_kitchen.sage_attention import PrequantizedInt8Attention
 
+import comfy.wan_kernel_build as wan_kernel_build
 from comfy.ldm.modules.attention import (
     _comfy_kitchen_int8_inputs,
     attention_comfy_kitchen_int8,
@@ -29,8 +30,6 @@ _DEFAULT_TOPK_DENSITY = 0.40
 _DEFAULT_MIN_SEQ_LEN = 12000
 _DEFAULT_TEMPORAL_RADIUS = 1
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = os.path.dirname(_HERE)
 _DLL = None
 _DLL_FAILED = False
 _ERR = ctypes.create_string_buffer(2048)
@@ -39,44 +38,38 @@ _ERR = ctypes.create_string_buffer(2048)
 def _dll_candidates() -> list[str]:
     return [
         os.environ.get("WAN_SPARSE_ATTN_DLL", ""),
-        os.path.join(
-            _REPO,
-            "custom_nodes",
-            "wan_animate_prep",
-            "csrc",
-            "build",
-            "wan_sparse_attn.dll",
-        ),
+        wan_kernel_build.kernel_binary_path("wan_sparse_attn"),
     ]
 
 
 def _cuda_dirs() -> list[str]:
-    cuda = os.environ.get(
-        "CUDA_PATH", r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3"
-    )
-    return [
-        os.path.join(os.path.dirname(torch.__file__), "lib"),
-        os.path.join(cuda, "bin"),
-    ]
+    return wan_kernel_build.cuda_runtime_dirs()
 
 
 def load():
-    """Load ``wan_sparse_attn.dll`` lazily; return None if unavailable."""
+    """Load ``wan_sparse_attn`` shared library lazily (auto-building if needed); return None if unavailable."""
     global _DLL, _DLL_FAILED
     if _DLL is not None:
         return _DLL
     if _DLL_FAILED:
         return None
-    path = next((p for p in _dll_candidates() if p and os.path.isfile(p)), None)
+    override = os.environ.get("WAN_SPARSE_ATTN_DLL", "")
+    if override and os.path.isfile(override):
+        path = override
+    else:
+        path = wan_kernel_build.ensure_kernel("wan_sparse_attn")
+        if path is None:
+            path = next((p for p in _dll_candidates() if p and os.path.isfile(p)), None)
     if path is None:
         _DLL_FAILED = True
         return None
-    for d in _cuda_dirs():
-        if os.path.isdir(d):
-            try:
-                os.add_dll_directory(d)
-            except Exception:
-                pass
+    if hasattr(os, "add_dll_directory"):
+        for d in _cuda_dirs():
+            if os.path.isdir(d):
+                try:
+                    os.add_dll_directory(d)
+                except Exception:
+                    pass
     try:
         lib = ctypes.CDLL(path)
         ptr = ctypes.c_void_p

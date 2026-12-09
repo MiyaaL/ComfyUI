@@ -954,10 +954,16 @@ int launch_v_int8_quant(
 
 }  // namespace
 
+#ifdef _WIN32
+#define WAN_EXPORT __declspec(dllexport)
+#else
+#define WAN_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
 // dtype_code: 1 = float16, 2 = bfloat16
-__declspec(dllexport) int wan_adaln_convrot256_quant(
+WAN_EXPORT int wan_adaln_convrot256_quant(
     const void* x,
     const void* scale,
     const void* shift,
@@ -986,7 +992,7 @@ __declspec(dllexport) int wan_adaln_convrot256_quant(
   return 1;
 }
 
-__declspec(dllexport) int wan_q_rmsnorm_rope_int8_quant(
+WAN_EXPORT int wan_q_rmsnorm_rope_int8_quant(
     const void* q_raw,
     const void* norm_w,
     float eps,
@@ -1016,7 +1022,7 @@ __declspec(dllexport) int wan_q_rmsnorm_rope_int8_quant(
   return 1;
 }
 
-__declspec(dllexport) int wan_k_rmsnorm_rope_int8_quant(
+WAN_EXPORT int wan_k_rmsnorm_rope_int8_quant(
     const void* k_raw,
     const void* norm_w,
     float eps,
@@ -1051,7 +1057,7 @@ __declspec(dllexport) int wan_k_rmsnorm_rope_int8_quant(
   return 1;
 }
 
-__declspec(dllexport) int wan_v_int8_quant(
+WAN_EXPORT int wan_v_int8_quant(
     const void* v_raw,
     float* v_amax_buf,
     void* v_int8,

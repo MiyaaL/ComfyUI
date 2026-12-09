@@ -11,12 +11,8 @@ import os
 
 import torch
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = os.path.dirname(_HERE)
-_DLLS = (
-    os.environ.get("WAN_VAE_OPS_DLL", ""),
-    os.path.join(_REPO, "custom_nodes", "wan_animate_prep", "csrc", "build", "wan_vae_ops.dll"),
-)
+import comfy.wan_kernel_build as wan_kernel_build
+
 _DLL = None
 _DLL_LOAD_FAILED = False
 _ERR = ctypes.create_string_buffer(2048)
@@ -38,11 +34,15 @@ def is_fp16_conv_enabled() -> bool:
     return is_fused_enabled() and os.environ.get("COMFY_WAN_VAE_FP16_CONV", "1") != "0"
 
 
+def _dll_candidates():
+    return (
+        os.environ.get("WAN_VAE_OPS_DLL", ""),
+        wan_kernel_build.kernel_binary_path("wan_vae_ops"),
+    )
+
+
 def _cuda_dirs():
-    dirs = [os.path.join(os.path.dirname(torch.__file__), "lib")]
-    cuda = os.environ.get("CUDA_PATH", r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3")
-    dirs.append(os.path.join(cuda, "bin"))
-    return dirs
+    return wan_kernel_build.cuda_runtime_dirs()
 
 
 def load():
@@ -50,19 +50,26 @@ def load():
     if _DLL is not None:
         return _DLL
     if _DLL_LOAD_FAILED:
-        raise FileNotFoundError("wan_vae_ops.dll previously failed to load")
-    path = next((p for p in _DLLS if p and os.path.isfile(p)), None)
+        raise FileNotFoundError("wan_vae_ops shared library previously failed to load")
+    override = os.environ.get("WAN_VAE_OPS_DLL", "")
+    if override and os.path.isfile(override):
+        path = override
+    else:
+        path = wan_kernel_build.ensure_kernel("wan_vae_ops")
+        if path is None:
+            path = next((p for p in _dll_candidates() if p and os.path.isfile(p)), None)
     if path is None:
         _DLL_LOAD_FAILED = True
         raise FileNotFoundError(
-            "wan_vae_ops.dll not found; build custom_nodes/wan_animate_prep/csrc/build_vae.bat"
+            "wan_vae_ops shared library not found; run `python -m comfy.wan_kernel_build --only wan_vae_ops`"
         )
-    for d in _cuda_dirs():
-        if os.path.isdir(d):
-            try:
-                os.add_dll_directory(d)
-            except Exception:
-                pass
+    if hasattr(os, "add_dll_directory"):
+        for d in _cuda_dirs():
+            if os.path.isdir(d):
+                try:
+                    os.add_dll_directory(d)
+                except Exception:
+                    pass
     try:
         lib = ctypes.CDLL(path)
         ptr = ctypes.c_void_p

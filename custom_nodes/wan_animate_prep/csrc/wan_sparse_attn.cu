@@ -1291,9 +1291,15 @@ static inline int check_cuda(cudaError_t st, const char *what, char *err, int er
 // C ABI Exports
 // ============================================================================
 
+#ifdef _WIN32
+#define WAN_EXPORT __declspec(dllexport)
+#else
+#define WAN_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
-__declspec(dllexport) int wan_sparse_pool_qkv_int8(
+WAN_EXPORT int wan_sparse_pool_qkv_int8(
     const int8_t *q_int8,
     const float *q_scale,
     float *q_mean,
@@ -1343,7 +1349,7 @@ __declspec(dllexport) int wan_sparse_pool_qkv_int8(
   return 0;
 }
 
-__declspec(dllexport) int wan_sparse_route_blocks(
+WAN_EXPORT int wan_sparse_route_blocks(
     const float *scores,
     uint16_t *active_idx,
     int32_t *active_count,
@@ -1388,7 +1394,7 @@ __declspec(dllexport) int wan_sparse_route_blocks(
   return wan_sparse::check_cuda(cudaGetLastError(), "route_blocks_and_tail_kernel", err, err_len);
 }
 
-__declspec(dllexport) int wan_sparse_int8_attend(
+WAN_EXPORT int wan_sparse_int8_attend(
     const int8_t *q_int8,
     const int8_t *k_int8,
     const int8_t *v_int8,

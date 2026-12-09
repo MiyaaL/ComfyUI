@@ -827,9 +827,15 @@ cudaError_t launch_upsample_pad2d_ndhwc_typed(
 
 }  // namespace
 
+#ifdef _WIN32
+#define WAN_EXPORT __declspec(dllexport)
+#else
+#define WAN_EXPORT __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
-__declspec(dllexport) int wan_rms_norm_silu_pad3d(
+WAN_EXPORT int wan_rms_norm_silu_pad3d(
     const void* x,
     const void* gamma,
     const void* bias,
@@ -911,7 +917,7 @@ __declspec(dllexport) int wan_rms_norm_silu_pad3d(
   return 0;
 }
 
-__declspec(dllexport) int wan_upsample_pad2d_ndhwc(
+WAN_EXPORT int wan_upsample_pad2d_ndhwc(
     const void* x,
     void* out,
     int64_t B,

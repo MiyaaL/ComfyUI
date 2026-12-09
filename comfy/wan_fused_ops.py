@@ -22,12 +22,7 @@ import torch.nn as nn
 import comfy.model_management
 import comfy.ops
 from comfy.quant_ops import QuantizedTensor
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = os.path.dirname(_HERE)
-_DLL_CANDIDATES = (
-    os.path.join(_REPO, "custom_nodes", "wan_animate_prep", "csrc", "build", "wan_fused_ops.dll"),
-)
+import comfy.wan_kernel_build as wan_kernel_build
 
 _DLL = None
 _DLL_FAILED = False
@@ -53,26 +48,31 @@ def enabled() -> bool:
 def _dll_paths() -> list[str]:
     override = os.environ.get("COMFY_WAN_FUSED_OPS_DLL", "")
     paths = [override] if override else []
-    paths.extend(_DLL_CANDIDATES)
+    paths.append(wan_kernel_build.kernel_binary_path("wan_fused_ops"))
     return paths
 
 
 def load():
-    """Load wan_fused_ops.dll lazily, returning the CDLL handle or None."""
+    """Load wan_fused_ops shared library lazily (auto-building if needed), returning CDLL or None."""
     global _DLL, _DLL_FAILED
     if _DLL is not None:
         return _DLL
     if _DLL_FAILED:
         return None
 
-    path = next((p for p in _dll_paths() if p and os.path.isfile(p)), None)
+    override = os.environ.get("COMFY_WAN_FUSED_OPS_DLL", "")
+    if override and os.path.isfile(override):
+        path = override
+    else:
+        path = wan_kernel_build.ensure_kernel("wan_fused_ops")
+        if path is None:
+            path = next((p for p in _dll_paths() if p and os.path.isfile(p)), None)
     if path is None:
         _DLL_FAILED = True
         return None
 
-    cuda_root = os.environ.get("CUDA_PATH", r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3")
-    for directory in (os.path.join(os.path.dirname(torch.__file__), "lib"), os.path.join(cuda_root, "bin")):
-        if os.path.isdir(directory):
+    if hasattr(os, "add_dll_directory"):
+        for directory in wan_kernel_build.cuda_runtime_dirs():
             try:
                 os.add_dll_directory(directory)
             except Exception:
