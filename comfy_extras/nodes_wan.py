@@ -1188,17 +1188,17 @@ class WanAnimateToVideo(io.ComfyNode):
             else:
                 pose_video = pose_video[video_frame_offset:]
 
+        pose_video_pixels = None
         if pose_video is not None:
             pose_video = comfy.utils.common_upscale(pose_video[:length].movedim(-1, 1), width, height, "area", "center").movedim(1, -1)
             if not trim_to_pose_video:
                 if pose_video.shape[0] < length:
                     pose_video = torch.cat((pose_video,) + (pose_video[-1:],) * (length - pose_video.shape[0]), dim=0)
-
-            pose_video_latent = vae.encode(pose_video[:, :, :, :3])
-            positive = node_helpers.conditioning_set_values(positive, {"pose_video_latent": pose_video_latent})
-            negative = node_helpers.conditioning_set_values(negative, {"pose_video_latent": pose_video_latent})
-
-            if trim_to_pose_video:
+                pose_video_pixels = pose_video[:, :, :, :3]
+            else:
+                pose_video_latent = vae.encode(pose_video[:, :, :, :3])
+                positive = node_helpers.conditioning_set_values(positive, {"pose_video_latent": pose_video_latent})
+                negative = node_helpers.conditioning_set_values(negative, {"pose_video_latent": pose_video_latent})
                 latent_length = pose_video_latent.shape[2]
                 length = latent_length * 4 - 3
                 image = image[:length]
@@ -1242,7 +1242,76 @@ class WanAnimateToVideo(io.ComfyNode):
                 if character_mask.shape[2] > ref_images_num:
                     mask_refmotion[:, :, ref_images_num:character_mask.shape[2]] = character_mask[:, :, ref_images_num:]
 
-        concat_latent_image = torch.cat((concat_latent_image, vae.encode(image[:, :, :, :3])), dim=2)
+        bg_pixels = image[:, :, :, :3]
+        bg_latent = None
+        if pose_video_pixels is not None:
+            from comfy.ldm.wan.vae import WanVAE as _WanVAE
+            from comfy.stream_stage import release_after as _release_after
+            from comfy.wan_vae_kernels import is_fused_enabled as _wan_vae_fused_enabled
+
+            can_batch_encode = (
+                _wan_vae_fused_enabled()
+                and isinstance(getattr(vae, "first_stage_model", None), _WanVAE)
+                and not getattr(vae, "not_video", False)
+                and getattr(vae, "latent_dim", None) == 3
+                and pose_video_pixels.ndim == 4
+                and bg_pixels.ndim == 4
+                and pose_video_pixels.shape == bg_pixels.shape
+            )
+            if can_batch_encode:
+                @_release_after
+                def _encode_wan_video_pair(vae_wrapper, pose_in, bg_in):
+                    vae_wrapper.throw_exception_if_invalid()
+                    p_crop = vae_wrapper.vae_encode_crop_pixels(pose_in).movedim(-1, 1).movedim(1, 0)
+                    b_crop = vae_wrapper.vae_encode_crop_pixels(bg_in).movedim(-1, 1).movedim(1, 0)
+                    sample_shape_b1 = (1,) + tuple(p_crop.shape)
+                    with comfy.model_management.cuda_device_context(vae_wrapper.device):
+                        mem_b1 = vae_wrapper.memory_used_encode(sample_shape_b1, vae_wrapper.vae_dtype)
+                        comfy.model_management.load_models_gpu(
+                            [vae_wrapper.patcher],
+                            memory_required=mem_b1,
+                            force_full_load=vae_wrapper.disable_offload,
+                        )
+                        free_mem = vae_wrapper.patcher.get_free_memory(vae_wrapper.device)
+                        out_dtype = vae_wrapper.vae_output_dtype()
+                        with torch.no_grad():
+                            if free_mem >= int(mem_b1 * 1.5):
+                                p_gpu = vae_wrapper.process_input(p_crop.to(device=vae_wrapper.device)).to(dtype=vae_wrapper.vae_dtype)
+                                b_gpu = vae_wrapper.process_input(b_crop.to(device=vae_wrapper.device)).to(dtype=vae_wrapper.vae_dtype)
+                                batch_in = torch.stack((p_gpu, b_gpu), dim=0)
+                                del p_gpu, b_gpu
+                                lat = vae_wrapper.first_stage_model.encode(batch_in).to(device=vae_wrapper.output_device, dtype=out_dtype)
+                                del batch_in
+                                p_lat, b_lat = lat[:1].contiguous(), lat[1:2].contiguous()
+                            else:
+                                p_gpu = vae_wrapper.process_input(p_crop.to(device=vae_wrapper.device)).to(dtype=vae_wrapper.vae_dtype).unsqueeze(0)
+                                p_lat = vae_wrapper.first_stage_model.encode(p_gpu).to(device=vae_wrapper.output_device, dtype=out_dtype)
+                                del p_gpu
+                                b_gpu = vae_wrapper.process_input(b_crop.to(device=vae_wrapper.device)).to(dtype=vae_wrapper.vae_dtype).unsqueeze(0)
+                                b_lat = vae_wrapper.first_stage_model.encode(b_gpu).to(device=vae_wrapper.output_device, dtype=out_dtype)
+                                del b_gpu
+                    if vae_wrapper.format_encoded is not None:
+                        p_lat = vae_wrapper.format_encoded(p_lat)
+                        b_lat = vae_wrapper.format_encoded(b_lat)
+                    return p_lat, b_lat
+
+                try:
+                    pose_video_latent, bg_latent = _encode_wan_video_pair(vae, pose_video_pixels, bg_pixels)
+                except Exception as e:
+                    comfy.model_management.raise_non_oom(e)
+                    logging.warning("Warning: Ran out of memory during batched WanVAE encoding, falling back to sequential VAE encoding.")
+                    comfy.model_management.soft_empty_cache()
+                    pose_video_latent = vae.encode(pose_video_pixels)
+                    bg_latent = vae.encode(bg_pixels)
+            else:
+                pose_video_latent = vae.encode(pose_video_pixels)
+                bg_latent = vae.encode(bg_pixels)
+            positive = node_helpers.conditioning_set_values(positive, {"pose_video_latent": pose_video_latent})
+            negative = node_helpers.conditioning_set_values(negative, {"pose_video_latent": pose_video_latent})
+        else:
+            bg_latent = vae.encode(bg_pixels)
+
+        concat_latent_image = torch.cat((concat_latent_image, bg_latent), dim=2)
 
 
         mask_refmotion = mask_refmotion.view(1, mask_refmotion.shape[2] // 4, 4, mask_refmotion.shape[3], mask_refmotion.shape[4]).transpose(1, 2)

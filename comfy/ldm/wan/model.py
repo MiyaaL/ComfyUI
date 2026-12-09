@@ -6,7 +6,12 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.ldm.modules.attention import (
+    AttentionTensorContainer,
+    ComfyAttention,
+    attention_comfy_kitchen_int8,
+    optimized_attention,
+)
 from comfy.ldm.flux.layers import EmbedND
 from comfy.ldm.flux.math import apply_rope1, rope
 import comfy.ldm.common_dit
@@ -14,6 +19,7 @@ import comfy.model_management
 import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
+import comfy.wan_fused_ops as wan_fused_ops
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -59,68 +65,190 @@ class WanSelfAttention(nn.Module):
         self.norm_q = operation_settings.get("operations").RMSNorm(dim, eps=eps, elementwise_affine=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")) if qk_norm else nn.Identity()
         self.norm_k = operation_settings.get("operations").RMSNorm(dim, eps=eps, elementwise_affine=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")) if qk_norm else nn.Identity()
 
-    def forward(self, x, freqs, transformer_options={}):
+    def forward(self, x, freqs, transformer_options={}, x_quant=None, residual=None, residual_scale=None):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
         """
         patches = transformer_options.get("patches", {})
+        has_attn1_patch = bool(patches.get("attn1_patch"))
+        has_override = "optimized_attention_override" in transformer_options
 
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+        x_shape = x.shape
+        x_dtype = x.dtype
 
-        def qkv_fn_q(x):
-            q = self.norm_q(self.q(x)).view(b, s, n, d)
-            return apply_rope1(q, freqs)
+        if x_quant is not None:
+            x_q, x_s = x_quant[0], x_quant[1]
+            x_quant.clear()
+        elif (
+            wan_fused_ops.enabled()
+            and x.is_cuda
+            and not x.requires_grad
+            and x_dtype in (torch.bfloat16, torch.float16)
+            and x.numel() > 0
+            and wan_fused_ops.is_convrot_int8_linear(self.q)
+            and wan_fused_ops.is_convrot_int8_linear(self.k)
+            and wan_fused_ops.is_convrot_int8_linear(self.v)
+        ):
+            x_q, x_s = wan_fused_ops.quantize_convrot256(x)
+        else:
+            x_q = x_s = None
 
-        def qkv_fn_k(x):
-            k = self.norm_k(self.k(x)).view(b, s, n, d)
-            return apply_rope1(k, freqs)
+        attn_fn = None
+        if not has_override and not has_attn1_patch:
+            attn_fn = self.comfy_attention.function if self.comfy_attention.function is not None else optimized_attention
+        preq_fn = getattr(attn_fn, "prequantized_function", None) if attn_fn is not None else None
+        is_dense_ck_int8 = preq_fn is None and attn_fn is attention_comfy_kitchen_int8
 
-        #These two are VRAM hogs, so we want to do all of q computation and
-        #have pytorch garbage collect the intermediates on the sub function
-        #return before we touch k
-        q = qkv_fn_q(x)
-        k = qkv_fn_k(x)
-
-        if patches.get("attn1_patch"):
-            q_patch, k_patch = q, k
-        q = AttentionTensorContainer(q.view(b, s, n * d))
-        k = AttentionTensorContainer(k.view(b, s, n * d))
-        v = AttentionTensorContainer(self.v(x).view(b, s, n * d))
-
-        x = optimized_attention(
-            q, k, v,
-            heads=self.num_heads,
-            preferred_attention=self.comfy_attention,
-            transformer_options=transformer_options,
+        use_fused_preq = (
+            (preq_fn is not None or is_dense_ck_int8)
+            and wan_fused_ops.can_use_fused_qkv_prequant(x, freqs, self.norm_q, self.norm_k, n, d)
         )
 
-        if "attn1_patch" in patches:
-            for p in patches["attn1_patch"]:
-                x = p({"x": x, "q": q_patch, "k": k_patch, "transformer_options": transformer_options})
+        if use_fused_preq:
+            cta_k = wan_fused_ops.select_cta_k(s)
+            if x_q is not None:
+                q_raw = wan_fused_ops.int8_linear_from_quantized(self.q, x_q, x_s, x_shape, x_dtype)
+            else:
+                q_raw = self.q(x)
+            q_int8, q_scale = wan_fused_ops.fuse_q_rmsnorm_rope_int8(q_raw, self.norm_q, freqs, n)
+            del q_raw
 
+            if x_q is not None:
+                k_raw = wan_fused_ops.int8_linear_from_quantized(self.k, x_q, x_s, x_shape, x_dtype)
+            else:
+                k_raw = self.k(x)
+            k_int8, k_scale = wan_fused_ops.fuse_k_rmsnorm_rope_int8(k_raw, self.norm_k, freqs, n, cta_k)
+            del k_raw
+
+            if x_q is not None:
+                v_raw = wan_fused_ops.int8_linear_from_quantized(self.v, x_q, x_s, x_shape, x_dtype)
+                del x_q, x_s
+            else:
+                v_raw = self.v(x)
+            v_int8, v_scale = wan_fused_ops.fuse_v_int8(v_raw, n, cta_k)
+            del v_raw
+
+            preq = wan_fused_ops.build_prequantized_int8_attention(
+                q_int8, q_scale, k_int8, k_scale, v_int8, v_scale, x_dtype, cta_k, d
+            )
+            del q_int8, q_scale, k_int8, k_scale, v_int8, v_scale
+            out = wan_fused_ops.run_prequantized_attention(preq, preq_fn, transformer_options)
+            del preq
+            x = out.transpose(1, 2).reshape(b, s, n * d)
+            del out
+        else:
+            def qkv_fn_q():
+                q_lin = (
+                    wan_fused_ops.int8_linear_from_quantized(self.q, x_q, x_s, x_shape, x_dtype)
+                    if x_q is not None
+                    else self.q(x)
+                )
+                q = self.norm_q(q_lin).view(b, s, n, d)
+                return apply_rope1(q, freqs)
+
+            def qkv_fn_k():
+                k_lin = (
+                    wan_fused_ops.int8_linear_from_quantized(self.k, x_q, x_s, x_shape, x_dtype)
+                    if x_q is not None
+                    else self.k(x)
+                )
+                k = self.norm_k(k_lin).view(b, s, n, d)
+                return apply_rope1(k, freqs)
+
+            # These two are VRAM hogs, so we want to do all of q computation and
+            # have pytorch garbage collect the intermediates on the sub function
+            # return before we touch k
+            q = qkv_fn_q()
+            k = qkv_fn_k()
+
+            if has_attn1_patch:
+                q_patch, k_patch = q, k
+            q = AttentionTensorContainer(q.view(b, s, n * d))
+            k = AttentionTensorContainer(k.view(b, s, n * d))
+            if x_q is not None:
+                v_lin = wan_fused_ops.int8_linear_from_quantized(self.v, x_q, x_s, x_shape, x_dtype)
+                del x_q, x_s
+            else:
+                v_lin = self.v(x)
+            v = AttentionTensorContainer(v_lin.view(b, s, n * d))
+
+            x = optimized_attention(
+                q, k, v,
+                heads=self.num_heads,
+                preferred_attention=self.comfy_attention,
+                transformer_options=transformer_options,
+            )
+
+            if "attn1_patch" in patches:
+                for p in patches["attn1_patch"]:
+                    x = p({"x": x, "q": q_patch, "k": k_patch, "transformer_options": transformer_options})
+
+        if residual is not None and not has_attn1_patch and wan_fused_ops.can_fuse_residual(residual, residual_scale, self.dim):
+            return comfy.ops.linear_input_act(
+                self.o, x, None, residual=residual, residual_scale=residual_scale.reshape(self.dim)
+            )
         x = self.o(x)
+        if residual is not None:
+            return torch.addcmul(residual, x, residual_scale)
         return x
 
 
 class WanT2VCrossAttention(WanSelfAttention):
 
-    def forward(self, x, context, transformer_options={}, **kwargs):
+    def forward(self, x, context, transformer_options={}, q_quant=None, residual=None, **kwargs):
         r"""
         Args:
             x(Tensor): Shape [B, L1, C]
             context(Tensor): Shape [B, L2, C]
         """
         # compute query, key, value
-        q = AttentionTensorContainer(self.norm_q(self.q(x)))
-        k = AttentionTensorContainer(self.norm_k(self.k(context)))
-        v = AttentionTensorContainer(self.v(context))
+        if q_quant is not None:
+            q_lin = wan_fused_ops.int8_linear_from_quantized(self.q, q_quant[0], q_quant[1], x.shape, x.dtype)
+            q_quant.clear()
+        else:
+            q_lin = self.q(x)
+        q = AttentionTensorContainer(self.norm_q(q_lin))
+        del q_lin
+
+        if (
+            wan_fused_ops.enabled()
+            and context.is_cuda
+            and not context.requires_grad
+            and context.dtype in (torch.bfloat16, torch.float16)
+            and context.numel() > 0
+            and wan_fused_ops.is_convrot_int8_linear(self.k)
+            and wan_fused_ops.is_convrot_int8_linear(self.v)
+        ):
+            c_q, c_s = wan_fused_ops.quantize_convrot256(context)
+            k = AttentionTensorContainer(
+                self.norm_k(wan_fused_ops.int8_linear_from_quantized(self.k, c_q, c_s, context.shape, context.dtype))
+            )
+            v = AttentionTensorContainer(
+                wan_fused_ops.int8_linear_from_quantized(self.v, c_q, c_s, context.shape, context.dtype)
+            )
+            del c_q, c_s
+        else:
+            k = AttentionTensorContainer(self.norm_k(self.k(context)))
+            v = AttentionTensorContainer(self.v(context))
 
         # compute attention
         x = optimized_attention(q, k, v, heads=self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
 
+        if (
+            residual is not None
+            and wan_fused_ops.enabled()
+            and residual.is_cuda
+            and not residual.requires_grad
+            and residual.dtype in (torch.bfloat16, torch.float16)
+        ):
+            ones = wan_fused_ops.cached_ones(residual.device, residual.dtype, self.dim)
+            return comfy.ops.linear_input_act(self.o, x, None, residual=residual, residual_scale=ones)
         x = self.o(x)
+        if residual is not None:
+            return residual + x
         return x
 
 
@@ -139,7 +267,7 @@ class WanI2VCrossAttention(WanSelfAttention):
         # self.alpha = nn.Parameter(torch.zeros((1, )))
         self.norm_k_img = operation_settings.get("operations").RMSNorm(dim, eps=eps, elementwise_affine=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")) if qk_norm else nn.Identity()
 
-    def forward(self, x, context, context_img_len, transformer_options={}):
+    def forward(self, x, context, context_img_len, transformer_options={}, q_quant=None, residual=None):
         r"""
         Args:
             x(Tensor): Shape [B, L1, C]
@@ -149,21 +277,81 @@ class WanI2VCrossAttention(WanSelfAttention):
         context = context[:, context_img_len:]
 
         # compute query, key, value
-        q = self.norm_q(self.q(x))
-        k_img = AttentionTensorContainer(self.norm_k_img(self.k_img(context_img)))
-        v_img = AttentionTensorContainer(self.v_img(context_img))
+        if q_quant is not None:
+            q_lin = wan_fused_ops.int8_linear_from_quantized(self.q, q_quant[0], q_quant[1], x.shape, x.dtype)
+            q_quant.clear()
+        else:
+            q_lin = self.q(x)
+        q = self.norm_q(q_lin)
+        del q_lin
+
+        if (
+            wan_fused_ops.enabled()
+            and context_img.is_cuda
+            and not context_img.requires_grad
+            and context_img.dtype in (torch.bfloat16, torch.float16)
+            and context_img.numel() > 0
+            and wan_fused_ops.is_convrot_int8_linear(self.k_img)
+            and wan_fused_ops.is_convrot_int8_linear(self.v_img)
+        ):
+            ci_q, ci_s = wan_fused_ops.quantize_convrot256(context_img)
+            k_img = AttentionTensorContainer(
+                self.norm_k_img(
+                    wan_fused_ops.int8_linear_from_quantized(
+                        self.k_img, ci_q, ci_s, context_img.shape, context_img.dtype
+                    )
+                )
+            )
+            v_img = AttentionTensorContainer(
+                wan_fused_ops.int8_linear_from_quantized(
+                    self.v_img, ci_q, ci_s, context_img.shape, context_img.dtype
+                )
+            )
+            del ci_q, ci_s
+        else:
+            k_img = AttentionTensorContainer(self.norm_k_img(self.k_img(context_img)))
+            v_img = AttentionTensorContainer(self.v_img(context_img))
         # Sageattn can cause Nans here, don't allow it as there is no speed difference anyway as img attention is tiny.
         img_x = optimized_attention(AttentionTensorContainer(q), k_img, v_img, heads=self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options, low_precision_attention=False)
         del k_img, v_img
         # compute attention
         q = AttentionTensorContainer(q)
-        k = AttentionTensorContainer(self.norm_k(self.k(context)))
-        v = AttentionTensorContainer(self.v(context))
+        if (
+            wan_fused_ops.enabled()
+            and context.is_cuda
+            and not context.requires_grad
+            and context.dtype in (torch.bfloat16, torch.float16)
+            and context.numel() > 0
+            and wan_fused_ops.is_convrot_int8_linear(self.k)
+            and wan_fused_ops.is_convrot_int8_linear(self.v)
+        ):
+            c_q, c_s = wan_fused_ops.quantize_convrot256(context)
+            k = AttentionTensorContainer(
+                self.norm_k(wan_fused_ops.int8_linear_from_quantized(self.k, c_q, c_s, context.shape, context.dtype))
+            )
+            v = AttentionTensorContainer(
+                wan_fused_ops.int8_linear_from_quantized(self.v, c_q, c_s, context.shape, context.dtype)
+            )
+            del c_q, c_s
+        else:
+            k = AttentionTensorContainer(self.norm_k(self.k(context)))
+            v = AttentionTensorContainer(self.v(context))
         x = optimized_attention(q, k, v, heads=self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
 
         # output
         x = x + img_x
+        if (
+            residual is not None
+            and wan_fused_ops.enabled()
+            and residual.is_cuda
+            and not residual.requires_grad
+            and residual.dtype in (torch.bfloat16, torch.float16)
+        ):
+            ones = wan_fused_ops.cached_ones(residual.device, residual.dtype, self.dim)
+            return comfy.ops.linear_input_act(self.o, x, None, residual=residual, residual_scale=ones)
         x = self.o(x)
+        if residual is not None:
+            return residual + x
         return x
 
 
@@ -195,8 +383,21 @@ def modulate(x, norm, shift, scale):
 class WanFeedForward(nn.Sequential):
     """[Linear, GELU(tanh), Linear], with the GELU folded into the down-projection."""
 
-    def forward(self, x):
-        return comfy.ops.linear_input_act(self[2], self[0](x), "gelu_tanh")
+    def forward(self, x, x_quant=None, residual=None, residual_scale=None):
+        if x_quant is not None:
+            hidden = wan_fused_ops.int8_linear_from_quantized(self[0], x_quant[0], x_quant[1], x.shape, x.dtype)
+            x_quant.clear()
+        else:
+            hidden = self[0](x)
+        if residual is not None and wan_fused_ops.can_fuse_residual(residual, residual_scale, self[2].out_features):
+            return comfy.ops.linear_input_act(
+                self[2], hidden, "gelu_tanh",
+                residual=residual, residual_scale=residual_scale.reshape(self[2].out_features),
+            )
+        out = comfy.ops.linear_input_act(self[2], hidden, "gelu_tanh")
+        if residual is not None:
+            return torch.addcmul(residual, out, residual_scale)
+        return out
 
 
 class WanAttentionBlock(nn.Module):
@@ -266,22 +467,117 @@ class WanAttentionBlock(nn.Module):
 
         # self-attention
         x = x.contiguous() # otherwise implicit in LayerNorm
-        y = self.self_attn(
-            modulate(x, self.norm1, e[0], e[1]),
-            freqs, transformer_options=transformer_options)
+        fused = (
+            wan_fused_ops.enabled()
+            and x.is_cuda
+            and not x.requires_grad
+            and x.dtype in (torch.bfloat16, torch.float16)
+        )
+        has_attn1_patch = bool(patches.get("attn1_patch"))
+        plain_sa = type(self.self_attn) is WanSelfAttention
+        can_fuse_sa_res = (
+            fused
+            and plain_sa
+            and not has_attn1_patch
+            and wan_fused_ops.can_fuse_residual(x, e[2], self.dim)
+        )
+        can_fuse_sa_in = (
+            fused
+            and plain_sa
+            and wan_fused_ops.is_plain_layernorm(self.norm1, affine=False)
+            and wan_fused_ops.can_use_adaln_convrot256(x, e[1], e[0])
+            and wan_fused_ops.is_convrot_int8_linear(self.self_attn.q)
+            and wan_fused_ops.is_convrot_int8_linear(self.self_attn.k)
+            and wan_fused_ops.is_convrot_int8_linear(self.self_attn.v)
+        )
+        if can_fuse_sa_in:
+            xq_sa, xs_sa = wan_fused_ops.adaln_convrot256_quant(x, e[1], e[0], self.norm1.eps, add_one=True)
+            sa_quant = [xq_sa, xs_sa]
+            del xq_sa, xs_sa
+            if can_fuse_sa_res:
+                x = self.self_attn(
+                    x, freqs, transformer_options=transformer_options,
+                    x_quant=sa_quant, residual=x, residual_scale=e[2],
+                )
+            else:
+                y = self.self_attn(x, freqs, transformer_options=transformer_options, x_quant=sa_quant)
+                x = torch.addcmul(x, y, repeat_e(e[2], x))
+                del y
+        elif can_fuse_sa_res:
+            x_mod = modulate(x, self.norm1, e[0], e[1])
+            x = self.self_attn(
+                x_mod, freqs, transformer_options=transformer_options,
+                residual=x, residual_scale=e[2],
+            )
+            del x_mod
+        else:
+            y = self.self_attn(
+                modulate(x, self.norm1, e[0], e[1]),
+                freqs, transformer_options=transformer_options)
 
-        x = torch.addcmul(x, y, repeat_e(e[2], x))
-        del y
+            x = torch.addcmul(x, y, repeat_e(e[2], x))
+            del y
 
         # cross-attention & ffn
-        x = x + self.cross_attn(self.norm3(x), context, context_img_len=context_img_len, transformer_options=transformer_options)
+        plain_ca = type(self.cross_attn) in (WanI2VCrossAttention, WanT2VCrossAttention)
+        can_fuse_ca_res = fused and plain_ca
+        can_fuse_ca_in = (
+            fused
+            and plain_ca
+            and wan_fused_ops.is_plain_layernorm(self.norm3, affine=True)
+            and wan_fused_ops.can_use_adaln_convrot256(x, None, None)
+            and wan_fused_ops.is_convrot_int8_linear(self.cross_attn.q)
+        )
+        if can_fuse_ca_in:
+            xq_ca, xs_ca = wan_fused_ops.layernorm_convrot256_quant(x, self.norm3)
+            ca_quant = [xq_ca, xs_ca]
+            del xq_ca, xs_ca
+            x = self.cross_attn(
+                x, context, context_img_len=context_img_len,
+                transformer_options=transformer_options, q_quant=ca_quant, residual=x,
+            )
+        elif can_fuse_ca_res:
+            x = self.cross_attn(
+                self.norm3(x), context, context_img_len=context_img_len,
+                transformer_options=transformer_options, residual=x,
+            )
+        else:
+            x = x + self.cross_attn(self.norm3(x), context, context_img_len=context_img_len, transformer_options=transformer_options)
 
         if "attn2_patch" in patches:
             for p in patches["attn2_patch"]:
                 x = p({"x": x, "transformer_options": transformer_options})
 
-        y = self.ffn(modulate(x, self.norm2, e[3], e[4]))
-        x = torch.addcmul(x, y, repeat_e(e[5], x))
+        plain_ffn = type(self.ffn) is WanFeedForward
+        can_fuse_ffn_res = (
+            fused
+            and plain_ffn
+            and wan_fused_ops.can_fuse_residual(x, e[5], self.dim)
+        )
+        can_fuse_ffn_in = (
+            fused
+            and plain_ffn
+            and wan_fused_ops.is_plain_layernorm(self.norm2, affine=False)
+            and wan_fused_ops.can_use_adaln_convrot256(x, e[4], e[3])
+            and wan_fused_ops.is_convrot_int8_linear(self.ffn[0])
+        )
+        if can_fuse_ffn_in:
+            xq_ffn, xs_ffn = wan_fused_ops.adaln_convrot256_quant(x, e[4], e[3], self.norm2.eps, add_one=True)
+            ffn_quant = [xq_ffn, xs_ffn]
+            del xq_ffn, xs_ffn
+            if can_fuse_ffn_res:
+                x = self.ffn(x, x_quant=ffn_quant, residual=x, residual_scale=e[5])
+            else:
+                y = self.ffn(x, x_quant=ffn_quant)
+                x = torch.addcmul(x, y, repeat_e(e[5], x))
+                del y
+        elif can_fuse_ffn_res:
+            x_mod2 = modulate(x, self.norm2, e[3], e[4])
+            x = self.ffn(x_mod2, residual=x, residual_scale=e[5])
+            del x_mod2
+        else:
+            y = self.ffn(modulate(x, self.norm2, e[3], e[4]))
+            x = torch.addcmul(x, y, repeat_e(e[5], x))
         return x
 
 

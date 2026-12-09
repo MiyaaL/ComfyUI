@@ -20,6 +20,7 @@ from comfy.ldm.modules.attention import (
     optimized_attention,
 )
 import comfy.model_management
+import comfy.wan_sparse_attn
 
 class CausalConv1d(nn.Module):
 
@@ -538,40 +539,65 @@ class AnimateWanModel(WanModel):
                 self._motion_vec_cache.popitem(last=False)
         return x, motion_vec
 
-    def _configure_self_attention(self, device):
-        """Enable comfy_kitchen INT8 self-attention on AnimateWanModel blocks.
+    def _configure_self_attention(self, device, seq_len=None):
+        """Enable block-sparse or dense comfy_kitchen INT8 self-attention on AnimateWanModel blocks.
 
         Configured lazily per forward because ComfyAttention._load_from_state_dict
         resets self.function to None when no explicit checkpoint config is present.
         Only touches block.self_attn.comfy_attention (never cross_attn or face_adapter),
-        respects explicit checkpoint/object-patched configs, and supports runtime
-        opt-out via COMFY_WAN_ANIMATE_INT8_ATTN=0.
+        respects explicit checkpoint/object-patched configs, enables block-sparse INT8
+        for long video sequences (``seq_len >= min_seq_len``), and supports runtime
+        opt-out via COMFY_WAN_ANIMATE_INT8_ATTN=0 / COMFY_WAN_ANIMATE_SPARSE_ATTN=0.
         """
+        head_dim = self.dim // self.num_heads
         want_int8 = (
             os.environ.get("COMFY_WAN_ANIMATE_INT8_ATTN", "1") != "0"
             and not comfy.model_management.in_training
             and COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE
-            and (self.dim // self.num_heads) <= 256
+            and head_dim <= 256
             and comfy_kitchen.int8_attention_is_available(device)
         )
+        want_sparse = (
+            want_int8
+            and head_dim == 128
+            and seq_len is not None
+            and seq_len >= comfy.wan_sparse_attn.min_seq_len()
+            and comfy.wan_sparse_attn.is_enabled(device)
+        )
+        sparse_fn = comfy.wan_sparse_attn.wan_sparse_int8_attention
+        if want_sparse:
+            target_fn = sparse_fn
+            target_method = "wan_sparse_int8"
+        elif want_int8:
+            target_fn = attention_comfy_kitchen_int8
+            target_method = "comfy_kitchen_int8"
+        else:
+            target_fn = None
+            target_method = None
+
+        auto_funcs = (attention_comfy_kitchen_int8, sparse_fn)
         enabled = 0
         for block in self.blocks:
             self_attn = getattr(block, "self_attn", None)
             attn = getattr(self_attn, "comfy_attention", None)
             if attn is None or attn.config is not None:
                 continue
-            if want_int8:
-                if attn.function is None:
-                    attn.function = attention_comfy_kitchen_int8
-                    attn.method = "comfy_kitchen_int8"
+            if target_fn is not None:
+                if attn.function is None or (
+                    getattr(attn, "_wan_animate_auto_int8", False)
+                    and attn.function in auto_funcs
+                    and attn.function is not target_fn
+                ):
+                    attn.function = target_fn
+                    attn.method = target_method
                     attn._wan_animate_auto_int8 = True
                     enabled += 1
-            elif getattr(attn, "_wan_animate_auto_int8", False) and attn.function is attention_comfy_kitchen_int8:
+            elif getattr(attn, "_wan_animate_auto_int8", False) and attn.function in auto_funcs:
                 attn.function = None
                 attn.method = None
                 attn._wan_animate_auto_int8 = False
         if enabled:
-            logging.info("AnimateWanModel: enabled comfy_kitchen INT8 self-attention on %d blocks", enabled)
+            logging.info("AnimateWanModel: enabled %s self-attention on %d blocks", target_method, enabled)
 
     def forward_orig(
         self,
@@ -622,7 +648,9 @@ class AnimateWanModel(WanModel):
         blocks_replace = patches_replace.get("dit", {})
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "double"
-        self._configure_self_attention(x.device)
+        transformer_options["wan_grid_sizes"] = tuple(int(v) for v in grid_sizes)
+        transformer_options["wan_img_offset"] = int(img_offset)
+        self._configure_self_attention(x.device, seq_len=x.shape[1])
         with block_sequence(self.blocks, x.device, transformer_options, dtype=x.dtype, malloc_scope="block") as sequence:
             for i, block in sequence:
                 transformer_options["block_index"] = i

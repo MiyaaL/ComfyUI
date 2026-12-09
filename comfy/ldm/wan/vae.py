@@ -7,10 +7,292 @@ import torch.nn.functional as F
 from einops import rearrange
 from comfy.ldm.modules.diffusionmodules.model import vae_attention, torch_cat_if_needed
 
+import comfy.model_management
 import comfy.ops
+import comfy.quant_ops
+import comfy.wan_vae_kernels as wan_vae_kernels
 ops = comfy.ops.disable_weight_init
 
 CACHE_T = 2
+
+
+def _use_fused_vae(x: torch.Tensor, module: nn.Module | None = None) -> bool:
+    if (
+        not x.is_cuda
+        or x.requires_grad
+        or comfy.model_management.in_training
+        or torch.version.hip is not None
+        or x.dtype not in (torch.float16, torch.bfloat16)
+        or not wan_vae_kernels.is_fused_enabled()
+        or not wan_vae_kernels.available()
+    ):
+        return False
+    if module is not None:
+        if module.training:
+            return False
+        if torch.is_grad_enabled():
+            for p in module.parameters():
+                if p.requires_grad:
+                    return False
+                break
+    return True
+
+
+def _use_fp16_conv(x: torch.Tensor) -> bool:
+    if not wan_vae_kernels.is_fp16_conv_enabled():
+        return False
+    ck = getattr(comfy.quant_ops, "ck", None)
+    if ck is None or not hasattr(ck, "fp16_conv3d"):
+        return False
+    if not x.is_cuda or torch.cuda.get_device_capability(x.device)[0] < 8:
+        return False
+    return x.dtype in (torch.float16, torch.bfloat16)
+
+
+def _ndhwc_to_nhwc_view(x: torch.Tensor) -> torch.Tensor:
+    b, c, t, h, w = x.shape
+    if not x.is_contiguous(memory_format=torch.channels_last_3d):
+        x = x.contiguous(memory_format=torch.channels_last_3d)
+    return x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).permute(0, 3, 1, 2)
+
+
+def _nhwc_to_ndhwc_view(x: torch.Tensor, b: int, t: int) -> torch.Tensor:
+    _, c, h, w = x.shape
+    if not x.is_contiguous(memory_format=torch.channels_last):
+        x = x.contiguous(memory_format=torch.channels_last)
+    return x.permute(0, 2, 3, 1).reshape(b, t, h, w, c).permute(0, 4, 1, 2, 3)
+
+
+def _is_resident_static(mod: nn.Module) -> bool:
+    return (
+        not getattr(mod, "comfy_cast_weights", False)
+        and not getattr(mod, "weight_function", ())
+        and not getattr(mod, "bias_function", ())
+        and mod.weight is not None
+        and mod.weight.is_cuda
+    )
+
+
+class _FusedVaeContext:
+    """Per-encode/decode execution context caching converted weights for resident layers.
+
+    Dynamic VRAM / AIMDO layers (``comfy_cast_weights=True``) always go through
+    ``comfy.ops.CastBiasWeightContext`` and are never retained across calls.
+    """
+
+    def __init__(self, use_fp16_conv: bool, work_dtype: torch.dtype):
+        self.use_fp16_conv = use_fp16_conv
+        self.work_dtype = work_dtype
+        self._conv3d_wb: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        self._conv2d_wb: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        self._conv2d_3d_wb: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        self._norm_gb: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
+
+    def clear(self):
+        self._conv3d_wb.clear()
+        self._conv2d_wb.clear()
+        self._conv2d_3d_wb.clear()
+        self._norm_gb.clear()
+
+    def can_use_fp16_conv3d(self, conv: nn.Conv3d) -> bool:
+        if not self.use_fp16_conv:
+            return False
+        return (
+            conv.groups == 1
+            and conv.dilation == (1, 1, 1)
+            and conv.stride[0] == 1
+            and conv.in_channels >= 8
+            and (conv.in_channels % 8) == 0
+            and (conv.out_channels % 8) == 0
+        )
+
+    def can_use_fp16_conv2d_as_3d(self, conv: nn.Conv2d) -> bool:
+        if not self.use_fp16_conv:
+            return False
+        return (
+            conv.groups == 1
+            and conv.dilation == (1, 1)
+            and conv.in_channels >= 8
+            and (conv.in_channels % 8) == 0
+            and (conv.out_channels % 8) == 0
+        )
+
+    def get_norm_gb(self, norm: "RMS_norm", device: torch.device) -> tuple[torch.Tensor, torch.Tensor | None]:
+        key = id(norm)
+        cached = self._norm_gb.get(key)
+        if cached is not None:
+            return cached
+        gamma = norm.gamma.to(device=device, dtype=self.work_dtype).reshape(-1).contiguous()
+        bias = norm.bias.to(device=device, dtype=self.work_dtype).reshape(-1).contiguous() if norm.bias is not None else None
+        res = (gamma, bias)
+        self._norm_gb[key] = res
+        return res
+
+    def _run_conv3d_with_wb(
+        self,
+        conv: nn.Conv3d,
+        x_in: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        autopad: str | None,
+        pre_padded_hw: bool,
+        residual: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if autopad == "causal_zero":
+            weight = weight[:, :, -x_in.shape[2]:, :, :]
+        weight_cl = weight.contiguous(memory_format=torch.channels_last_3d)
+        if bias is not None and not bias.is_contiguous():
+            bias = bias.contiguous()
+
+        use_ck = self.can_use_fp16_conv3d(conv) and x_in.dtype == torch.float16
+        if use_ck:
+            _, p_h, p_w = conv.padding
+            if not pre_padded_hw and (p_h or p_w):
+                x_in, _ = wan_vae_kernels.rms_norm_silu_pad3d(
+                    x_in,
+                    pad_hw=(p_h, p_h, p_w, p_w),
+                    apply_norm=False,
+                    apply_silu=False,
+                    ndhwc=True,
+                )
+            if not x_in.is_contiguous(memory_format=torch.channels_last_3d):
+                x_in = x_in.contiguous(memory_format=torch.channels_last_3d)
+            if residual is not None and not residual.is_contiguous(memory_format=torch.channels_last_3d):
+                residual = residual.contiguous(memory_format=torch.channels_last_3d)
+            return comfy.quant_ops.ck.fp16_conv3d(x_in, weight_cl, bias, residual, list(conv.stride))
+
+        conv_pad = (0, 0, 0) if pre_padded_hw else conv.padding
+        out = F.conv3d(x_in, weight_cl, bias, stride=conv.stride, padding=conv_pad, dilation=conv.dilation, groups=conv.groups)
+        if residual is not None:
+            out.add_(residual)
+        return out
+
+    def conv3d(
+        self,
+        conv: nn.Conv3d,
+        x_in: torch.Tensor,
+        autopad: str | None = None,
+        pre_padded_hw: bool = False,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        comfy.ops.run_every_op()
+        if _is_resident_static(conv):
+            key = id(conv)
+            wb = self._conv3d_wb.get(key)
+            if wb is None:
+                w = conv.weight.to(dtype=self.work_dtype).contiguous(memory_format=torch.channels_last_3d)
+                b = conv.bias.to(dtype=self.work_dtype).contiguous() if conv.bias is not None else None
+                wb = (w, b)
+                self._conv3d_wb[key] = wb
+            return self._run_conv3d_with_wb(conv, x_in, wb[0], wb[1], autopad, pre_padded_hw, residual)
+
+        with comfy.ops.CastBiasWeightContext(conv, x_in, offloadable=True) as (weight, bias):
+            return self._run_conv3d_with_wb(conv, x_in, weight, bias, autopad, pre_padded_hw, residual)
+
+    def conv2d_nhwc(self, conv: nn.Conv2d, x_in: torch.Tensor, padding=None) -> torch.Tensor:
+        comfy.ops.run_every_op()
+        pad = conv.padding if padding is None else padding
+        if _is_resident_static(conv):
+            key = id(conv)
+            wb = self._conv2d_wb.get(key)
+            if wb is None:
+                w = conv.weight.to(dtype=self.work_dtype).contiguous(memory_format=torch.channels_last)
+                b = conv.bias.to(dtype=self.work_dtype).contiguous() if conv.bias is not None else None
+                wb = (w, b)
+                self._conv2d_wb[key] = wb
+            return F.conv2d(x_in, wb[0], wb[1], stride=conv.stride, padding=pad, dilation=conv.dilation, groups=conv.groups)
+
+        with comfy.ops.CastBiasWeightContext(conv, x_in, offloadable=True) as (weight, bias):
+            w_cl = weight.contiguous(memory_format=torch.channels_last)
+            return F.conv2d(x_in, w_cl, bias, stride=conv.stride, padding=pad, dilation=conv.dilation, groups=conv.groups)
+
+    def conv2d_as_fp16_3d(self, conv: nn.Conv2d, x_pad_ndhwc: torch.Tensor) -> torch.Tensor:
+        """Run a 2D Conv2d as a 1xKxK fp16_conv3d on a spatially pre-padded NDHWC 5D tensor."""
+        comfy.ops.run_every_op()
+        stride3d = [1, conv.stride[0], conv.stride[1]]
+        if _is_resident_static(conv):
+            key = id(conv)
+            wb = self._conv2d_3d_wb.get(key)
+            if wb is None:
+                w = conv.weight.to(dtype=self.work_dtype).unsqueeze(2).contiguous(memory_format=torch.channels_last_3d)
+                b = conv.bias.to(dtype=self.work_dtype).contiguous() if conv.bias is not None else None
+                wb = (w, b)
+                self._conv2d_3d_wb[key] = wb
+            return comfy.quant_ops.ck.fp16_conv3d(x_pad_ndhwc, wb[0], wb[1], None, stride3d)
+
+        with comfy.ops.CastBiasWeightContext(conv, x_pad_ndhwc, offloadable=True) as (weight, bias):
+            w_cl = weight.unsqueeze(2).contiguous(memory_format=torch.channels_last_3d)
+            if bias is not None and not bias.is_contiguous():
+                bias = bias.contiguous()
+            return comfy.quant_ops.ck.fp16_conv3d(x_pad_ndhwc, w_cl, bias, None, stride3d)
+
+
+def _fused_causal_conv3d_step(
+    ctx: _FusedVaeContext,
+    conv: "CausalConv3d",
+    x: torch.Tensor,
+    norm: "RMS_norm | None" = None,
+    apply_silu: bool = False,
+    feat_cache: list | None = None,
+    feat_idx: list[int] | None = None,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Single-pass norm+silu+temporal-pad/cache+spatial-pad+cache_out followed by Conv3d."""
+    prev_cache = None
+    idx = None
+    save_cache_t = 0
+    if feat_cache is not None and feat_idx is not None:
+        idx = feat_idx[0]
+        prev_cache = feat_cache[idx]
+        feat_cache[idx] = None
+        save_cache_t = CACHE_T
+
+    causal_zero = prev_cache is None and x.shape[2] == 1 and conv._padding > 0
+    if causal_zero:
+        pad_front = 0
+        autopad = "causal_zero"
+    elif conv._padding > 0:
+        cache_t = prev_cache.shape[2] if prev_cache is not None else 0
+        pad_front = max(0, conv._padding - cache_t)
+        autopad = None
+    else:
+        pad_front = 0
+        autopad = None
+
+    use_ck = ctx.can_use_fp16_conv3d(conv) and x.dtype == torch.float16
+    p_h, p_w = conv.padding[1], conv.padding[2]
+    pad_hw = (p_h, p_h, p_w, p_w) if (use_ck and (p_h or p_w)) else (0, 0, 0, 0)
+
+    gamma, bias = ctx.get_norm_gb(norm, x.device) if norm is not None else (None, None)
+    needs_kernel = (
+        norm is not None
+        or apply_silu
+        or pad_front > 0
+        or prev_cache is not None
+        or any(pad_hw)
+        or save_cache_t > 0
+    )
+    if needs_kernel:
+        x_in, new_cache = wan_vae_kernels.rms_norm_silu_pad3d(
+            x,
+            gamma=gamma,
+            bias=bias,
+            cache_x=prev_cache,
+            pad_front=pad_front,
+            pad_hw=pad_hw,
+            save_cache_t=save_cache_t,
+            apply_norm=(norm is not None),
+            apply_silu=apply_silu,
+            ndhwc=True,
+        )
+        del prev_cache
+        if feat_cache is not None and idx is not None:
+            feat_cache[idx] = new_cache
+            feat_idx[0] += 1
+    else:
+        x_in = x
+
+    return ctx.conv3d(conv, x_in, autopad=autopad, pre_padded_hw=any(pad_hw), residual=residual)
 
 
 class CausalConv3d(ops.Conv3d):
@@ -60,6 +342,20 @@ class RMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else None
 
     def forward(self, x):
+        if (
+            self.channel_first
+            and x.ndim in (4, 5)
+            and _use_fused_vae(x, self)
+        ):
+            with torch.no_grad():
+                if x.ndim == 4:
+                    nhwc = x.is_contiguous(memory_format=torch.channels_last)
+                    return wan_vae_kernels.rms_norm_2d(x, self.gamma, self.bias, nhwc=nhwc)
+                ndhwc = x.is_contiguous(memory_format=torch.channels_last_3d)
+                out, _ = wan_vae_kernels.rms_norm_silu_pad3d(
+                    x, self.gamma, self.bias, apply_norm=True, apply_silu=False, ndhwc=ndhwc,
+                )
+                return out
         return F.normalize(
             x, dim=(1 if self.channel_first else -1)) * self.scale * self.gamma.to(x) + (self.bias.to(x) if self.bias is not None else 0)
 
@@ -99,7 +395,105 @@ class Resample(nn.Module):
         else:
             self.resample = nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], final=False):
+    def _forward_fused(self, x, ctx: _FusedVaeContext, feat_cache=None, feat_idx=[0], final=False):
+        b = x.shape[0]
+        interleave_t = False
+        if self.mode == 'upsample3d':
+            if feat_cache is not None:
+                idx = feat_idx[0]
+                if feat_cache[idx] is None:
+                    feat_cache[idx] = 'Rep'
+                    feat_idx[0] += 1
+                else:
+                    prev = None if feat_cache[idx] == 'Rep' else feat_cache[idx]
+                    feat_cache[idx] = None
+                    causal_zero = prev is None and x.shape[2] == 1
+                    pad_front = 0 if causal_zero else max(0, self.time_conv._padding - (prev.shape[2] if prev is not None else 0))
+                    x_tc, new_cache = wan_vae_kernels.rms_norm_silu_pad3d(
+                        x,
+                        cache_x=prev,
+                        pad_front=pad_front,
+                        pad_hw=(0, 0, 0, 0),
+                        save_cache_t=CACHE_T,
+                        apply_norm=False,
+                        apply_silu=False,
+                        ndhwc=True,
+                    )
+                    del prev
+                    feat_cache[idx] = new_cache
+                    feat_idx[0] += 1
+                    x = ctx.conv3d(self.time_conv, x_tc, autopad=("causal_zero" if causal_zero else None))
+                    interleave_t = True
+
+        if self.mode in ('upsample2d', 'upsample3d'):
+            conv2d = self.resample[1]
+            if ctx.can_use_fp16_conv2d_as_3d(conv2d) and x.dtype == torch.float16:
+                x_up = wan_vae_kernels.upsample_pad2d_ndhwc(x, scale_hw=2, interleave_t=interleave_t, pad_hw=(1, 1, 1, 1))
+                x = ctx.conv2d_as_fp16_3d(conv2d, x_up)
+            else:
+                x_up = wan_vae_kernels.upsample_pad2d_ndhwc(x, scale_hw=2, interleave_t=interleave_t, pad_hw=(0, 0, 0, 0))
+                t_up = x_up.shape[2]
+                x_2d = _ndhwc_to_nhwc_view(x_up)
+                x_2d = ctx.conv2d_nhwc(conv2d, x_2d)
+                x = _nhwc_to_ndhwc_view(x_2d, b, t_up)
+        elif self.mode in ('downsample2d', 'downsample3d'):
+            conv2d = self.resample[1]
+            x_pad = wan_vae_kernels.upsample_pad2d_ndhwc(x, scale_hw=1, interleave_t=False, pad_hw=(0, 1, 0, 1))
+            if ctx.can_use_fp16_conv2d_as_3d(conv2d) and x.dtype == torch.float16:
+                x = ctx.conv2d_as_fp16_3d(conv2d, x_pad)
+            else:
+                t_dn = x_pad.shape[2]
+                x_2d = _ndhwc_to_nhwc_view(x_pad)
+                x_2d = ctx.conv2d_nhwc(conv2d, x_2d)
+                x = _nhwc_to_ndhwc_view(x_2d, b, t_dn)
+
+        if self.mode == 'downsample3d':
+            if feat_cache is not None:
+                idx = feat_idx[0]
+                if feat_cache[idx] is None:
+                    feat_cache[idx] = x
+                else:
+                    prev = feat_cache[idx][:, :, -1:, :, :]
+                    feat_cache[idx] = None
+                    x_cat, new_cache = wan_vae_kernels.rms_norm_silu_pad3d(
+                        x,
+                        cache_x=prev,
+                        pad_front=0,
+                        pad_hw=(0, 0, 0, 0),
+                        save_cache_t=1,
+                        apply_norm=False,
+                        apply_silu=False,
+                        ndhwc=True,
+                    )
+                    del prev
+                    feat_cache[idx] = new_cache
+                    x = ctx.conv3d(self.time_conv, x_cat)
+
+                    deferred_x = feat_cache[idx + 1]
+                    if deferred_x is not None:
+                        x, _ = wan_vae_kernels.rms_norm_silu_pad3d(
+                            x,
+                            cache_x=deferred_x,
+                            pad_front=0,
+                            pad_hw=(0, 0, 0, 0),
+                            save_cache_t=0,
+                            apply_norm=False,
+                            apply_silu=False,
+                            ndhwc=True,
+                        )
+                        feat_cache[idx + 1] = None
+
+                    if x.shape[2] == 1 and not final:
+                        feat_cache[idx + 1] = x
+                        x = None
+
+                feat_idx[0] += 2
+        return x
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], final=False, _fused_ctx=None):
+        if _fused_ctx is not None:
+            return self._forward_fused(x, _fused_ctx, feat_cache=feat_cache, feat_idx=feat_idx, final=final)
+
         b, c, t, h, w = x.size()
         if self.mode == 'upsample3d':
             if feat_cache is not None:
@@ -167,7 +561,27 @@ class ResidualBlock(nn.Module):
         self.shortcut = CausalConv3d(in_dim, out_dim, 1) \
             if in_dim != out_dim else nn.Identity()
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], final=False):
+    def _forward_fused(self, x, ctx: _FusedVaeContext, feat_cache=None, feat_idx=[0]):
+        norm0 = self.residual[0]
+        conv1 = self.residual[2]
+        norm1 = self.residual[3]
+        conv2 = self.residual[6]
+
+        h = _fused_causal_conv3d_step(
+            ctx, conv1, x, norm=norm0, apply_silu=True, feat_cache=feat_cache, feat_idx=feat_idx,
+        )
+        if isinstance(self.shortcut, nn.Identity):
+            shortcut = x
+        else:
+            shortcut = ctx.conv3d(self.shortcut, x)
+        return _fused_causal_conv3d_step(
+            ctx, conv2, h, norm=norm1, apply_silu=True, feat_cache=feat_cache, feat_idx=feat_idx, residual=shortcut,
+        )
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], final=False, _fused_ctx=None):
+        if _fused_ctx is not None and (not self.training or self.residual[5].p == 0.0):
+            return self._forward_fused(x, _fused_ctx, feat_cache=feat_cache, feat_idx=feat_idx)
+
         old_x = x
         for layer in self.residual:
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
@@ -196,7 +610,22 @@ class AttentionBlock(nn.Module):
         self.proj = ops.Conv2d(dim, dim, 1)
         self.optimized_attention = vae_attention()
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], final=False):
+    def _forward_fused(self, x, ctx: _FusedVaeContext):
+        identity = x
+        b, _, t, _, _ = x.shape
+        x_2d = _ndhwc_to_nhwc_view(x)
+        gamma, bias = ctx.get_norm_gb(self.norm, x.device)
+        x_2d = wan_vae_kernels.rms_norm_2d(x_2d, gamma, bias, nhwc=True)
+        q, k, v = ctx.conv2d_nhwc(self.to_qkv, x_2d).chunk(3, dim=1)
+        x_2d = self.optimized_attention(q, k, v)
+        x_2d = ctx.conv2d_nhwc(self.proj, x_2d)
+        out = _nhwc_to_ndhwc_view(x_2d, b, t)
+        return out + identity
+
+    def forward(self, x, feat_cache=None, feat_idx=[0], final=False, _fused_ctx=None):
+        if _fused_ctx is not None:
+            return self._forward_fused(x, _fused_ctx)
+
         identity = x
         b, c, t, h, w = x.size()
         x = rearrange(x, 'b c t h w -> (b t) c h w')
@@ -266,7 +695,22 @@ class Encoder3d(nn.Module):
             RMS_norm(out_dim, images=False), nn.SiLU(),
             CausalConv3d(out_dim, z_dim, 3, padding=1))
 
-    def forward(self, x, feat_cache=None, feat_idx=[0], final=False):
+    def forward(self, x, feat_cache=None, feat_idx=[0], final=False, _fused_ctx=None):
+        if _fused_ctx is not None:
+            x = _fused_causal_conv3d_step(
+                _fused_ctx, self.conv1, x, feat_cache=feat_cache, feat_idx=feat_idx,
+            )
+            for layer in self.downsamples:
+                x = layer(x, feat_cache, feat_idx, final=final, _fused_ctx=_fused_ctx)
+                if x is None:
+                    return None
+            for layer in self.middle:
+                x = layer(x, feat_cache, feat_idx, final=final, _fused_ctx=_fused_ctx)
+            return _fused_causal_conv3d_step(
+                _fused_ctx, self.head[2], x, norm=self.head[0], apply_silu=True,
+                feat_cache=feat_cache, feat_idx=feat_idx,
+            )
+
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :]
@@ -354,16 +798,27 @@ class Decoder3d(nn.Module):
                 upsamples.append(Resample(out_dim, mode=mode))
                 scale *= 2.0
         self.upsamples = nn.Sequential(*upsamples)
+        self._has_upsample3d_after = [
+            any(isinstance(m, Resample) and m.mode == 'upsample3d' for m in self.upsamples[i + 1:])
+            for i in range(len(self.upsamples))
+        ]
 
         # output blocks
         self.head = nn.Sequential(
             RMS_norm(out_dim, images=False), nn.SiLU(),
             CausalConv3d(out_dim, output_channels, 3, padding=1))
 
-    def run_up(self, layer_idx, x_ref, feat_cache, feat_idx, out_chunks):
+    def run_up(self, layer_idx, x_ref, feat_cache, feat_idx, out_chunks, _fused_ctx=None):
         x = x_ref[0]
         x_ref[0] = None
         if layer_idx >= len(self.upsamples):
+            if _fused_ctx is not None:
+                x = _fused_causal_conv3d_step(
+                    _fused_ctx, self.head[2], x, norm=self.head[0], apply_silu=True,
+                    feat_cache=feat_cache, feat_idx=feat_idx,
+                )
+                out_chunks.append(x)
+                return
             for layer in self.head:
                 if isinstance(layer, CausalConv3d) and feat_cache is not None:
                     cache_x = x[:, :, -CACHE_T:, :, :]
@@ -376,28 +831,49 @@ class Decoder3d(nn.Module):
             return
 
         layer = self.upsamples[layer_idx]
-        if feat_cache is not None:
+        if _fused_ctx is not None:
+            x = layer(x, feat_cache, feat_idx, _fused_ctx=_fused_ctx)
+        elif feat_cache is not None:
             x = layer(x, feat_cache, feat_idx)
         else:
             x = layer(x)
 
-        if isinstance(layer, Resample) and layer.mode == 'upsample3d' and x.shape[2] > 2:
-            for frame_idx in range(0, x.shape[2], 2):
-                self.run_up(
-                    layer_idx + 1,
-                    [x[:, :, frame_idx:frame_idx + 2, :, :]],
-                    feat_cache,
-                    feat_idx.copy(),
-                    out_chunks,
-                )
-            del x
-            return
+        if isinstance(layer, Resample) and layer.mode == 'upsample3d':
+            max_t = 2
+            if (
+                _fused_ctx is not None
+                and not self._has_upsample3d_after[layer_idx]
+                and x.shape[0] * x.shape[3] * x.shape[4] <= 500_000
+            ):
+                max_t = 4
+            if x.shape[2] > max_t:
+                for frame_idx in range(0, x.shape[2], max_t):
+                    self.run_up(
+                        layer_idx + 1,
+                        [x[:, :, frame_idx:frame_idx + max_t, :, :]],
+                        feat_cache,
+                        feat_idx.copy(),
+                        out_chunks,
+                        _fused_ctx=_fused_ctx,
+                    )
+                del x
+                return
 
         next_x_ref = [x]
         del x
-        self.run_up(layer_idx + 1, next_x_ref, feat_cache, feat_idx, out_chunks)
+        self.run_up(layer_idx + 1, next_x_ref, feat_cache, feat_idx, out_chunks, _fused_ctx=_fused_ctx)
 
-    def forward(self, x, feat_cache=None, feat_idx=[0]):
+    def forward(self, x, feat_cache=None, feat_idx=[0], _fused_ctx=None):
+        if _fused_ctx is not None:
+            x = _fused_causal_conv3d_step(
+                _fused_ctx, self.conv1, x, feat_cache=feat_cache, feat_idx=feat_idx,
+            )
+            for layer in self.middle:
+                x = layer(x, feat_cache, feat_idx, _fused_ctx=_fused_ctx)
+            out_chunks = []
+            self.run_up(0, [x], feat_cache, feat_idx, out_chunks, _fused_ctx=_fused_ctx)
+            return out_chunks
+
         ## conv1
         if feat_cache is not None:
             idx = feat_idx[0]
@@ -460,6 +936,46 @@ class WanVAE(nn.Module):
                                  attn_scales, self.temperal_upsample, dropout)
 
     def encode(self, x):
+        if _use_fused_vae(x, self):
+            orig_dtype = x.dtype
+            use_fp16 = _use_fp16_conv(x)
+            work_dtype = torch.float16 if use_fp16 else orig_dtype
+            ctx = _FusedVaeContext(use_fp16_conv=use_fp16, work_dtype=work_dtype)
+            try:
+                with torch.no_grad():
+                    x_work = x.to(dtype=work_dtype).contiguous(memory_format=torch.channels_last_3d)
+                    b, _, _, h, w = x_work.shape
+                    t = 1 + ((x_work.shape[2] - 1) // 4) * 4
+                    feat_map = [None] * count_cache_layers(self.encoder) if t > 1 else None
+                    out_chunks = []
+                    out_ = self.encoder(
+                        x_work[:, :, :1, :, :],
+                        feat_cache=feat_map,
+                        feat_idx=[0],
+                        _fused_ctx=ctx,
+                    )
+                    if out_ is not None:
+                        out_chunks.append(out_)
+                    chunk_t = 4 if (b * h * w <= 500_000) else 2
+                    pos = 1
+                    while pos < t:
+                        end = min(pos + chunk_t, t)
+                        out_ = self.encoder(
+                            x_work[:, :, pos:end, :, :],
+                            feat_cache=feat_map,
+                            feat_idx=[0],
+                            final=(end == t),
+                            _fused_ctx=ctx,
+                        )
+                        if out_ is not None:
+                            out_chunks.append(out_)
+                        pos = end
+                    out = out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=2)
+                    mu, _ = ctx.conv3d(self.conv1, out).chunk(2, dim=1)
+                    return mu.to(dtype=orig_dtype).contiguous()
+            finally:
+                ctx.clear()
+
         conv_idx = [0]
         ## cache
         t = x.shape[2]
@@ -490,6 +1006,40 @@ class WanVAE(nn.Module):
         return mu
 
     def decode(self, z):
+        if _use_fused_vae(z, self):
+            orig_dtype = z.dtype
+            use_fp16 = _use_fp16_conv(z)
+            work_dtype = torch.float16 if use_fp16 else orig_dtype
+            ctx = _FusedVaeContext(use_fp16_conv=use_fp16, work_dtype=work_dtype)
+            try:
+                with torch.no_grad():
+                    z_work = z.to(dtype=work_dtype).contiguous(memory_format=torch.channels_last_3d)
+                    iter_ = 1 + z_work.shape[2] // 2
+                    feat_map = [None] * count_cache_layers(self.decoder) if iter_ > 1 else None
+                    x = ctx.conv3d(self.conv2, z_work)
+                    out = []
+                    for i in range(iter_):
+                        conv_idx = [0]
+                        if i == 0:
+                            out_ = self.decoder(
+                                x[:, :, i:i + 1, :, :],
+                                feat_cache=feat_map,
+                                feat_idx=conv_idx,
+                                _fused_ctx=ctx,
+                            )
+                        else:
+                            out_ = self.decoder(
+                                x[:, :, 1 + 2 * (i - 1):1 + 2 * i, :, :],
+                                feat_cache=feat_map,
+                                feat_idx=conv_idx,
+                                _fused_ctx=ctx,
+                            )
+                        out += out_
+                    res = out[0] if len(out) == 1 else torch.cat(out, dim=2)
+                    return res.to(dtype=orig_dtype).contiguous()
+            finally:
+                ctx.clear()
+
         # z: [b,c,t,h,w]
         iter_ = 1 + z.shape[2] // 2
         feat_map = None
