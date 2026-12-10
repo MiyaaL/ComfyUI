@@ -1,0 +1,1320 @@
+{
+  "id": "72ae53bf-ee66-5e14-94de-b361070ddaf5",
+  "revision": 0,
+  "last_node_id": 51,
+  "last_link_id": 19,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "MarkdownNote",
+      "pos": [
+        60,
+        -240
+      ],
+      "size": [
+        2160,
+        200
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "使用说明 · 黄金组合 (Qwen-Image 2.1 + 满血 Wan 2.2 Animate + RelayVSR 2x 高清保真)",
+      "properties": {
+        "Node name for S&R": "MarkdownNote"
+      },
+      "widgets_values": [
+        "### 黄金组合 · 电影级全自动流式视频换脸（RTX 4070 Ti 12 GB · 无限时长不爆内存版 v4）\n采用 **O(1) 恒定内存文件级流式分段架构** + **3 项定制 `sm_89` CUDA 内核**（77f 满窗 `64.3s -> ~38.1s`，提速 **1.68x**）：\n1. **零内存视频加载（`LoadVideo`）**：直接挂载磁盘视频文件句柄，不把整条视频一次性解码进内存，支持任意时长 1080p/4K 视频。\n2. **Stage 1 · 全片流式分镜扫描 + Qwen-Image 2.1 定妆锚点（`WanStreamShotPlanAndAnchors`）**：\n   - 逐帧流式扫缩略图检测全片镜头切点 + 全局 ArcFace 锁脸（内存 < 500 MB）；每镜头 1024px `hybrid_relight` + 8 步 Turbo 生成真实毛孔/光影锚点，并可直接在右侧预览。\n   - 支持 `force_rate`（`0` = 保持原帧率；设为 `16` 可匹配 Wan 2.2 原生帧率并再提速 ~1.9x，自动保音画同步）。\n3. **Stage 2+3 · 全自动流式分段 Wan 2.2 + RelayVSR 2x 直写 MP4（`WanStreamGoldenFaceSwap`）**：\n   - 自动按镜头切点对齐，每 `segment_windows=3` 窗（≈221 帧）分段流式读入 → DWPose 预处理 → 满血 Wan 2.2 14B 离线融合版（`4 步 euler shift=5.0` + 块稀疏 INT8 注意力 + 融合 VAE + 融合 DiT）→ RelayVSR 2x 超分 + GPU 2x 原画背景保真 → 直接 pipe 写入 H.264 MP4 并无损合回原音轨；\n   - 同镜头跨段自动携带 5 帧 `prev_tail` 与 Stage 3 尾帧交叉淡入（切镜自动重置），画质与整片无分段数学等价，**无论 30 秒还是 30 分钟，CPU 内存恒定 ~4–6 GB、显存恒定 ~5 GB**，且提供单调连续进度条。"
+      ],
+      "widgets_values_named": {
+        "text": "### 黄金组合 · 电影级全自动视频换脸（RTX 4070 Ti 12 GB 极限优化版 v3）\n融合三大强项 + 全链路硬件级加速 + 高秩离线蒸馏，彻底解决「塑料贴图感」「动作表情丢失」「长视频越跑越糊」：\n1. **Stage 1 · Qwen-Image 2.1 分镜原位写实定妆锚点**：自动切镜 + ArcFace 多人物锁脸；保留 **8 步 Turbo**（实测较 4 步 Lightning 相似度高 `+0.078` 且肤质更细腻无背景噪点），`cfg=1.0` 自动跳过空负 `Qwen3-VL 8B` 编码并开启 INT8 自注意力，每镜头 1024px `hybrid_relight` + `cpu/int8` 缓存极速重绘真毛孔与环境光锚点。\n2. **Stage 2 · 满血 Wan 2.2 Animate 14B 动作/微表情 1:1 复刻**：\n   - 搭载专用 `512×512 face_encoder + 8× face_adapter` 与 DWPose 像素级骨骼锁定，严格 1:1 还原口型、眨眼、微表情与全身/手部动作；\n   - **离线融合底模 `wan2.2_animate_14B_relight_lightx2v_r256_int8_convrot.safetensors`**：已将 **Relight r128** + **满血 LightX2V rank256** + 773 项 bias/norm 补丁零损离线合并并 ConvRot INT8 重量化（`0` Bypass hooks / `0` 额外推理耗时），默认 **`4 步 + euler + shift=5.0`**（实测姿态误差 `2.32 px` 与清晰度均优于 6 步基线，77f 满窗 DiT 仅 `~41–43 s` / 整窗 `~64 s`；极速草稿预览可将 `steps` 设为 `3`）；\n   - 默认 `mode=head`（整头+发丝+上颈一体和谐重绘，零发际线割裂且跳过 CPU BiSeNet/XSeg；如需保长发/衣领/前景手可切回 `face`）。\n3. **Stage 3 · RelayVSR 2x 细节超分 + GPU 2x 高清原画背景保真**：仅 1 步拉升至 **960p–1152p** 重建皮肤毛孔、睫毛与发丝，并在 GPU 上微批原地完成 2x 高清遮罩外原画背景保真合成（自动继承原帧率与原音轨）。"
+      },
+      "color": "#233",
+      "bgcolor": "#355"
+    },
+    {
+      "id": 10,
+      "type": "LoadImage",
+      "pos": [
+        60,
+        20
+      ],
+      "size": [
+        320,
+        340
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "image",
+          "type": "COMBO",
+          "widget": {
+            "name": "image"
+          },
+          "link": null
+        },
+        {
+          "name": "upload",
+          "type": "IMAGEUPLOAD",
+          "widget": {
+            "name": "upload"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "slot_index": 0,
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "title": "目标人脸参考图 (LoadImage)",
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "photo_2026-11-17_10-51-06.jpg",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "photo_2026-11-17_10-51-06.jpg",
+        "upload": "image"
+      }
+    },
+    {
+      "id": 11,
+      "type": "LoadVideo",
+      "pos": [
+        60,
+        400
+      ],
+      "size": [
+        320,
+        360
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": [
+            1
+          ]
+        }
+      ],
+      "title": "原视频输入 (零内存流式读取 · 无限时长)",
+      "properties": {
+        "Node name for S&R": "LoadVideo"
+      },
+      "widgets_values": [
+        "video_2026-12-05_03-01-10.mp4",
+        "image"
+      ]
+    },
+    {
+      "id": 20,
+      "type": "UNETLoader",
+      "pos": [
+        440,
+        20
+      ],
+      "size": [
+        340,
+        82
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "unet_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "unet_name"
+          },
+          "link": null
+        },
+        {
+          "name": "weight_dtype",
+          "type": "COMBO",
+          "widget": {
+            "name": "weight_dtype"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            3
+          ]
+        }
+      ],
+      "title": "Qwen-Image 2.1 底模 (INT8 ConvRot)",
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "qwen_image_2.1_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 21,
+      "type": "LoraLoaderModelOnly",
+      "pos": [
+        440,
+        140
+      ],
+      "size": [
+        340,
+        82
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 3
+        },
+        {
+          "name": "lora_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "lora_name"
+          },
+          "link": null
+        },
+        {
+          "name": "strength_model",
+          "type": "FLOAT",
+          "widget": {
+            "name": "strength_model"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            4
+          ]
+        }
+      ],
+      "title": "Qwen-Image 2.1 Turbo 8 步加速 LoRA",
+      "properties": {
+        "Node name for S&R": "LoraLoaderModelOnly"
+      },
+      "widgets_values": [
+        "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
+        1.0
+      ],
+      "widgets_values_named": {
+        "lora_name": "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors",
+        "strength_model": 1.0
+      }
+    },
+    {
+      "id": 22,
+      "type": "CLIPLoader",
+      "pos": [
+        440,
+        260
+      ],
+      "size": [
+        340,
+        106
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "clip_name"
+          },
+          "link": null
+        },
+        {
+          "name": "type",
+          "type": "COMBO",
+          "widget": {
+            "name": "type"
+          },
+          "link": null
+        },
+        {
+          "name": "device",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "device"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "slot_index": 0,
+          "links": [
+            5
+          ]
+        }
+      ],
+      "title": "Qwen3-VL 8B W4A8 视觉语言编码器",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "qwen3vl_8b_w4a8.safetensors",
+        "qwen_image",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_8b_w4a8.safetensors",
+        "type": "qwen_image",
+        "device": "default"
+      }
+    },
+    {
+      "id": 23,
+      "type": "VAELoader",
+      "pos": [
+        440,
+        400
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "slot_index": 0,
+          "links": [
+            6
+          ]
+        }
+      ],
+      "title": "Qwen-Image 2.1 VAE",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "qwen_image_2.1_vae_bf16.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+      }
+    },
+    {
+      "id": 24,
+      "type": "WanStreamShotPlanAndAnchors",
+      "pos": [
+        840,
+        20
+      ],
+      "size": [
+        430,
+        580
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 1
+        },
+        {
+          "name": "reference_image",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "qwen_model",
+          "type": "MODEL",
+          "link": 4
+        },
+        {
+          "name": "qwen_clip",
+          "type": "CLIP",
+          "link": 5
+        },
+        {
+          "name": "qwen_vae",
+          "type": "VAE",
+          "link": 6
+        },
+        {
+          "name": "target_person_image",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "stream_plan",
+          "type": "WAN_STREAM_PLAN",
+          "slot_index": 0,
+          "links": [
+            7
+          ]
+        },
+        {
+          "name": "anchor_preview",
+          "type": "IMAGE",
+          "slot_index": 1,
+          "links": [
+            8
+          ]
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "slot_index": 2,
+          "links": []
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "slot_index": 3,
+          "links": []
+        },
+        {
+          "name": "frame_count",
+          "type": "INT",
+          "slot_index": 4,
+          "links": []
+        },
+        {
+          "name": "fps",
+          "type": "FLOAT",
+          "slot_index": 5,
+          "links": []
+        }
+      ],
+      "title": "Stage 1 · 流式分镜扫描 + Qwen-Image 2.1 定妆锚点",
+      "properties": {
+        "Node name for S&R": "WanStreamShotPlanAndAnchors"
+      },
+      "widgets_values": [
+        480,
+        1024,
+        0.0,
+        "保留图1中人物的构图、身体姿态、头部角度、表情、服装、背景和脸部五官位置，严格按照图2人物的真实长相五官特征对图1人物脸部进行电影级真实化精修与自然重打光：彻底去除任何换脸塑料感、滤镜感与边缘模糊，重建真实细腻的皮肤毛孔纹理、自然睫毛眉丝与自然发际线碎发，并使脸部肤色、高光与阴影完全匹配图1原本的环境光线与色温，真实相机实拍质感。",
+        42,
+        "fixed",
+        true,
+        8,
+        1.0,
+        "hybrid_relight",
+        true,
+        0.32,
+        0.42,
+        "cpu",
+        "int8"
+      ]
+    },
+    {
+      "id": 25,
+      "type": "PreviewImage",
+      "pos": [
+        840,
+        640
+      ],
+      "size": [
+        430,
+        340
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 8
+        }
+      ],
+      "outputs": [],
+      "title": "预览：Stage 1 逐镜头 Qwen 2.1 定妆锚点",
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      }
+    },
+    {
+      "id": 31,
+      "type": "UNETLoader",
+      "pos": [
+        1340,
+        20
+      ],
+      "size": [
+        340,
+        82
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "unet_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "unet_name"
+          },
+          "link": null
+        },
+        {
+          "name": "weight_dtype",
+          "type": "COMBO",
+          "widget": {
+            "name": "weight_dtype"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            9
+          ]
+        }
+      ],
+      "title": "Wan 2.2 Animate 14B 离线融合版 (Relight r128 + LightX2V r256)",
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "wan2.2_animate_14B_relight_lightx2v_r256_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "wan2.2_animate_14B_relight_lightx2v_r256_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 32,
+      "type": "ModelPatchTorchSettings",
+      "pos": [
+        1340,
+        135
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 9
+        },
+        {
+          "name": "enable_fp16_accumulation",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "enable_fp16_accumulation"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            10
+          ]
+        }
+      ],
+      "title": "FP16 累加加速 (Tensor Core 2x)",
+      "properties": {
+        "Node name for S&R": "ModelPatchTorchSettings"
+      },
+      "widgets_values": [
+        true
+      ],
+      "widgets_values_named": {
+        "enable_fp16_accumulation": true
+      }
+    },
+    {
+      "id": 33,
+      "type": "ModelSamplingSD3",
+      "pos": [
+        1340,
+        225
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 10
+        },
+        {
+          "name": "shift",
+          "type": "FLOAT",
+          "widget": {
+            "name": "shift"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            11
+          ]
+        }
+      ],
+      "title": "采样偏移 (shift=5.0 · 4 步黄金配比 · 零运行期 LoRA 开销)",
+      "properties": {
+        "Node name for S&R": "ModelSamplingSD3"
+      },
+      "widgets_values": [
+        5.0
+      ],
+      "widgets_values_named": {
+        "shift": 5.0
+      }
+    },
+    {
+      "id": 36,
+      "type": "CLIPLoader",
+      "pos": [
+        1340,
+        320
+      ],
+      "size": [
+        340,
+        106
+      ],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "clip_name"
+          },
+          "link": null
+        },
+        {
+          "name": "type",
+          "type": "COMBO",
+          "widget": {
+            "name": "type"
+          },
+          "link": null
+        },
+        {
+          "name": "device",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "device"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "slot_index": 0,
+          "links": [
+            12,
+            13
+          ]
+        }
+      ],
+      "title": "文本编码器 UMT5-XXL",
+      "properties": {
+        "Node name for S&R": "CLIPLoader"
+      },
+      "widgets_values": [
+        "umt5_xxl_int8_convrot.safetensors",
+        "wan",
+        "default"
+      ],
+      "widgets_values_named": {
+        "clip_name": "umt5_xxl_int8_convrot.safetensors",
+        "type": "wan",
+        "device": "default"
+      }
+    },
+    {
+      "id": 37,
+      "type": "CLIPVisionLoader",
+      "pos": [
+        1340,
+        460
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "clip_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CLIP_VISION",
+          "type": "CLIP_VISION",
+          "slot_index": 0,
+          "links": [
+            17
+          ]
+        }
+      ],
+      "title": "视觉编码器 CLIP-Vision-H",
+      "properties": {
+        "Node name for S&R": "CLIPVisionLoader"
+      },
+      "widgets_values": [
+        "clip_vision_h.safetensors"
+      ],
+      "widgets_values_named": {
+        "clip_name": "clip_vision_h.safetensors"
+      }
+    },
+    {
+      "id": 38,
+      "type": "VAELoader",
+      "pos": [
+        1340,
+        550
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "slot_index": 0,
+          "links": [
+            16
+          ]
+        }
+      ],
+      "title": "Wan 2.1 VAE (480p 自动非分块快速解码)",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "wan_2.1_vae.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "wan_2.1_vae.safetensors"
+      }
+    },
+    {
+      "id": 41,
+      "type": "CLIPTextEncode",
+      "pos": [
+        1340,
+        645
+      ],
+      "size": [
+        340,
+        115
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 12
+        },
+        {
+          "name": "text",
+          "type": "STRING",
+          "widget": {
+            "name": "text"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [
+            14
+          ]
+        }
+      ],
+      "title": "正向提示词 (Prompt)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "A realistic cinematic video of the person from the reference image performing naturally in the exact scene, natural skin texture, fine pores, natural eyelashes and hairline, consistent ambient lighting and contact shadows, film grain, sharp focus, 24fps cinema quality."
+      ],
+      "widgets_values_named": {
+        "text": "A realistic cinematic video of the person from the reference image performing naturally in the exact scene, natural skin texture, fine pores, natural eyelashes and hairline, consistent ambient lighting and contact shadows, film grain, sharp focus, 24fps cinema quality."
+      }
+    },
+    {
+      "id": 42,
+      "type": "CLIPTextEncode",
+      "pos": [
+        1340,
+        795
+      ],
+      "size": [
+        340,
+        95
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 13
+        },
+        {
+          "name": "text",
+          "type": "STRING",
+          "widget": {
+            "name": "text"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "slot_index": 0,
+          "links": [
+            15
+          ]
+        }
+      ],
+      "title": "负向提示词 (CFG=1.0 时自动跳过)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "worst quality, blurry, plastic skin, unnatural lighting, distorted face, double face, flicker, watermark, jpeg artifacts"
+      ],
+      "widgets_values_named": {
+        "text": "worst quality, blurry, plastic skin, unnatural lighting, distorted face, double face, flicker, watermark, jpeg artifacts"
+      }
+    },
+    {
+      "id": 50,
+      "type": "UNETLoader",
+      "pos": [
+        1340,
+        930
+      ],
+      "size": [
+        340,
+        82
+      ],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "unet_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "unet_name"
+          },
+          "link": null
+        },
+        {
+          "name": "weight_dtype",
+          "type": "COMBO",
+          "widget": {
+            "name": "weight_dtype"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "slot_index": 0,
+          "links": [
+            18
+          ]
+        }
+      ],
+      "title": "RelayVSR 2x 1 步超分底模 (INT8 ConvRot)",
+      "properties": {
+        "Node name for S&R": "UNETLoader"
+      },
+      "widgets_values": [
+        "relayvsr_x2_lightx2v_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "relayvsr_x2_lightx2v_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 51,
+      "type": "VAELoader",
+      "pos": [
+        1340,
+        1045
+      ],
+      "size": [
+        340,
+        58
+      ],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "slot_index": 0,
+          "links": [
+            19
+          ]
+        }
+      ],
+      "title": "RelayVSR Flash VAE 2x",
+      "properties": {
+        "Node name for S&R": "VAELoader"
+      },
+      "widgets_values": [
+        "relayvsr_flash_vae_x2_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "vae_name": "relayvsr_flash_vae_x2_fp32.safetensors"
+      }
+    },
+    {
+      "id": 40,
+      "type": "WanStreamGoldenFaceSwap",
+      "pos": [
+        1740,
+        20
+      ],
+      "size": [
+        480,
+        960
+      ],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "stream_plan",
+          "type": "WAN_STREAM_PLAN",
+          "link": 7
+        },
+        {
+          "name": "wan_model",
+          "type": "MODEL",
+          "link": 11
+        },
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "link": 14
+        },
+        {
+          "name": "negative",
+          "type": "CONDITIONING",
+          "link": 15
+        },
+        {
+          "name": "wan_vae",
+          "type": "VAE",
+          "link": 16
+        },
+        {
+          "name": "clip_vision",
+          "type": "CLIP_VISION",
+          "link": 17
+        },
+        {
+          "name": "vsr_model",
+          "type": "MODEL",
+          "link": 18
+        },
+        {
+          "name": "vsr_vae",
+          "type": "VAE",
+          "link": 19
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "slot_index": 0,
+          "links": []
+        },
+        {
+          "name": "output_path",
+          "type": "STRING",
+          "slot_index": 1,
+          "links": []
+        }
+      ],
+      "title": "Stage 2+3 · 全自动流式分段 Wan 2.2 + RelayVSR 2x 直写 MP4",
+      "properties": {
+        "Node name for S&R": "WanStreamGoldenFaceSwap"
+      },
+      "widgets_values": [
+        "face",
+        1.05,
+        1.35,
+        42,
+        "fixed",
+        4,
+        1.0,
+        "euler",
+        "simple",
+        77,
+        5,
+        true,
+        true,
+        1.0,
+        91,
+        4,
+        true,
+        20,
+        3,
+        "Wan22-Golden-FaceSwap/golden-2x",
+        17,
+        true,
+        16,
+        "auto_sam2"
+      ]
+    }
+  ],
+  "links": [
+    [
+      1,
+      11,
+      0,
+      24,
+      0,
+      "VIDEO"
+    ],
+    [
+      2,
+      10,
+      0,
+      24,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      20,
+      0,
+      21,
+      0,
+      "MODEL"
+    ],
+    [
+      4,
+      21,
+      0,
+      24,
+      2,
+      "MODEL"
+    ],
+    [
+      5,
+      22,
+      0,
+      24,
+      3,
+      "CLIP"
+    ],
+    [
+      6,
+      23,
+      0,
+      24,
+      4,
+      "VAE"
+    ],
+    [
+      7,
+      24,
+      0,
+      40,
+      0,
+      "WAN_STREAM_PLAN"
+    ],
+    [
+      8,
+      24,
+      1,
+      25,
+      0,
+      "IMAGE"
+    ],
+    [
+      9,
+      31,
+      0,
+      32,
+      0,
+      "MODEL"
+    ],
+    [
+      10,
+      32,
+      0,
+      33,
+      0,
+      "MODEL"
+    ],
+    [
+      11,
+      33,
+      0,
+      40,
+      1,
+      "MODEL"
+    ],
+    [
+      12,
+      36,
+      0,
+      41,
+      0,
+      "CLIP"
+    ],
+    [
+      13,
+      36,
+      0,
+      42,
+      0,
+      "CLIP"
+    ],
+    [
+      14,
+      41,
+      0,
+      40,
+      2,
+      "CONDITIONING"
+    ],
+    [
+      15,
+      42,
+      0,
+      40,
+      3,
+      "CONDITIONING"
+    ],
+    [
+      16,
+      38,
+      0,
+      40,
+      4,
+      "VAE"
+    ],
+    [
+      17,
+      37,
+      0,
+      40,
+      5,
+      "CLIP_VISION"
+    ],
+    [
+      18,
+      50,
+      0,
+      40,
+      6,
+      "MODEL"
+    ],
+    [
+      19,
+      51,
+      0,
+      40,
+      7,
+      "VAE"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 1,
+      "title": "0. 输入（目标人脸 + 零内存流式视频）",
+      "bounding": [
+        40,
+        -15,
+        360,
+        800
+      ],
+      "color": "#3f789e"
+    },
+    {
+      "id": 2,
+      "title": "1. Stage 1 · 流式分镜 + Qwen-Image 2.1 定妆锚点",
+      "bounding": [
+        420,
+        -15,
+        875,
+        1020
+      ],
+      "color": "#2a5d4a"
+    },
+    {
+      "id": 3,
+      "title": "2. Wan 2.2 14B 离线融合版 + RelayVSR 2x 模型加载",
+      "bounding": [
+        1320,
+        -15,
+        380,
+        1140
+      ],
+      "color": "#5d3a7a"
+    },
+    {
+      "id": 4,
+      "title": "3. Stage 2+3 · 全自动流式分段直写高清 MP4 + 原音轨",
+      "bounding": [
+        1720,
+        -15,
+        520,
+        1020
+      ],
+      "color": "#8a5a2b"
+    }
+  ],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.62,
+      "offset": [
+        40,
+        340
+      ]
+    }
+  },
+  "version": 0.4
+}

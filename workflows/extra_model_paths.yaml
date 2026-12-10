@@ -1,0 +1,8 @@
+# Let ComfyUI see the LoRAs that live next to the MossInfer weights instead of copying them.
+# The diffusion model, text encoder and VAE are already inside ComfyUI/models, so only loras is redirected.
+moss_loras:
+    base_path: D:/dev/aigc/models
+    loras: lora/
+
+h3_attention_experiment:
+    custom_nodes: D:/dev/aigc/tools/h3-qkv-ab/custom_nodes
