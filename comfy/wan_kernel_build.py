@@ -268,6 +268,9 @@ def _find_vcvars64() -> str | None:
     if vs_install:
         candidates.append(os.path.join(vs_install, "VC", "Auxiliary", "Build", "vcvars64.bat"))
 
+    # Prefer portable D:\dev\install\vs before system-wide vswhere entries
+    candidates.append(r"D:\dev\install\vs\VC\Auxiliary\Build\vcvars64.bat")
+
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     vswhere = os.path.join(pf86, "Microsoft Visual Studio", "Installer", "vswhere.exe")
     if os.path.isfile(vswhere):
@@ -299,7 +302,6 @@ def _find_vcvars64() -> str | None:
                 candidates.append(
                     os.path.join(base, "Microsoft Visual Studio", year, edition, "VC", "Auxiliary", "Build", "vcvars64.bat")
                 )
-    candidates.append(r"D:\aigc\toolchain\vs\VC\Auxiliary\Build\vcvars64.bat")
 
     return next((p for p in candidates if p and os.path.isfile(p)), None)
 

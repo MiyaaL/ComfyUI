@@ -38,7 +38,7 @@ def _dll_candidates():
     return [
         os.environ.get("ATTN_PREPASS_DLL", ""),
         os.path.abspath(_DEFAULT_DLL),
-        r"D:\aigc\prof\kda-block-opt\kernels\attn_prepass\attn_prepass.dll",
+        r"D:\dev\aigc\prof\kda-block-opt\kernels\attn_prepass\attn_prepass.dll",
     ]
 
 
@@ -332,7 +332,7 @@ def _maybe_install_capture():
                 qw, _, qs = comfy.ops.cast_bias_weight(q_norm, q, offloadable=True)
                 kw_, _, ks = comfy.ops.cast_bias_weight(k_norm, q, offloadable=True)
                 d = q.shape[-1] // heads
-                path = os.path.join(r"D:\aigc\prof\kda-block-opt\runs\attn", f"real_{tag}.pt")
+                path = os.path.join(r"D:\dev\aigc\prof\kda-block-opt\runs\attn", f"real_{tag}.pt")
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 torch.save({
                     "q": q.detach().to("cpu", torch.bfloat16),
@@ -349,7 +349,7 @@ def _maybe_install_capture():
             res = orig(q, k, v, q_norm, k_norm, pe, heads, *a, **kw)
             if done == [1]:
                 try:
-                    _p = os.path.join(r"D:\aigc\prof\kda-block-opt\runs\attn", f"real_{tag}_out.pt")
+                    _p = os.path.join(r"D:\dev\aigc\prof\kda-block-opt\runs\attn", f"real_{tag}_out.pt")
                     torch.save({"out": res.detach().to("cpu", torch.bfloat16)}, _p)
                     done.append(2)
                 except Exception:

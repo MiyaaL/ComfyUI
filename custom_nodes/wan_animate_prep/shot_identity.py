@@ -30,14 +30,12 @@ _DEFAULT_MODEL_DIRS = (
     _COMFY_ROOT / "models" / "facefusion",
     _COMFY_ROOT / "models" / "face_parsing",
     _COMFY_ROOT / "models" / "onnx",
-    _COMFY_ROOT.parent.parent / "vswap" / "models" / "facefusion",
 )
 _DEFAULT_ORT_DLL_CANDIDATES = (
     _COMFY_ROOT / "models" / "onnx" / "onnxruntime.dll",
-    _COMFY_ROOT.parent.parent / "vswap" / "env" / "facefusion" / "Lib" / "site-packages" / "onnxruntime" / "capi" / "onnxruntime.dll",
 )
 
-# Verified canonical 5-point alignment templates (normalized [0, 1]) from FaceFusion / vswap
+# Verified canonical 5-point alignment templates (normalized [0, 1]) from FaceFusion
 TEMPLATE_ARCFACE_112_V2 = np.array(
     [
         [0.34191607, 0.46157411],

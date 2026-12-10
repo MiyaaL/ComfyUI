@@ -61,7 +61,6 @@ def find_model_file(env_var: str, filename: str) -> Path | None:
             _COMFY_ROOT / "models" / "facefusion" / filename,
             _COMFY_ROOT / "models" / "face_parsing" / filename,
             _COMFY_ROOT / "models" / "onnx" / filename,
-            _COMFY_ROOT.parent.parent / "vswap" / "models" / "facefusion" / filename,
         ]
     )
     for p in candidates:
@@ -203,6 +202,57 @@ def blockify_mask(mask_u8: np.ndarray, block: int = 32) -> np.ndarray:
     padded[:h, :w] = mask_u8
     blocks = padded.reshape(bh, block, bw, block).max(axis=(1, 3))
     out = np.repeat(np.repeat(blocks, block, axis=0), block, axis=1)
+    return out[:h, :w]
+
+
+def blockify_mask_occlusion_aware(
+    mask_u8: np.ndarray,
+    occluder_f32: np.ndarray | None = None,
+    block: int = 8,
+    face_scale: float = 160.0,
+) -> np.ndarray:
+    """Block-align a replacement mask while keeping large foreground occluder cores visible in bg.
+
+    Thin occluders (fingers, hair strands, cables) and the outer ~3-5px rim of large occluders
+    stay inside the generation mask so Stage 2 paints the swapped face cleanly underneath their
+    boundary (eliminating old-face halos), while the interior core of large occluders is kept
+    at 0 (visible in ``background_video``) so Wan 2.2 renders coherent contact shadows and lighting.
+    Stage 3 then composites the full crisp HD occluder matte cleanly on top.
+    """
+    if occluder_f32 is None or not np.any(occluder_f32 > 0.35):
+        return blockify_mask(mask_u8, block=block)
+
+    h, w = mask_u8.shape
+    occ = occluder_f32
+    if occ.shape[0] != h or occ.shape[1] != w:
+        occ = cv2.resize(occ.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # Erode the occluder slightly so Stage 2 paints ~3-5px underneath the occluder edge.
+    erode_r = max(2, min(6, int(round(0.028 * max(float(face_scale), 32.0)))))
+    occ_bin = (occ >= 0.45).astype(np.uint8) * 255
+    eker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_r + 1, 2 * erode_r + 1))
+    core_occ = cv2.erode(occ_bin, eker)
+
+    # Start from standard blockified mask over the unoccluded face (with rim under occluder).
+    work = mask_u8.copy()
+    work[core_occ > 127] = 0
+    if block <= 1:
+        return work
+
+    bh = max(1, (h + block - 1) // block)
+    bw = max(1, (w + block - 1) // block)
+    pad_w = np.zeros((bh * block, bw * block), dtype=np.uint8)
+    pad_w[:h, :w] = work
+    pad_c = np.zeros((bh * block, bw * block), dtype=np.uint8)
+    pad_c[:h, :w] = core_occ
+
+    w_blocks = pad_w.reshape(bh, block, bw, block)
+    c_blocks = pad_c.reshape(bh, block, bw, block)
+    max_w = w_blocks.max(axis=(1, 3))
+    mean_c = c_blocks.mean(axis=(1, 3))
+    # Any block dominated by the occluder core stays 0 (visible in background_video).
+    out_blocks = np.where(mean_c >= 110.0, np.uint8(0), max_w)
+    out = np.repeat(np.repeat(out_blocks, block, axis=0), block, axis=1)
     return out[:h, :w]
 
 
@@ -362,6 +412,143 @@ def _keep_components_touching_seed(mask_u8: np.ndarray, seed_u8: np.ndarray) -> 
     return (keep.astype(np.uint8)) * 255
 
 
+def run_xseg_frame(
+    frame_rgb: np.ndarray,
+    box: np.ndarray,
+    pose,
+    xseg: cv2.dnn.Net,
+    timings: dict[str, list[float]] | None = None,
+    blur_sigma: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run DeepFaceLab ``xseg_3`` on a single RGB frame and warp back to full-frame coordinates.
+
+    Returns ``(xmask_clean_full, xmask_raw_full)`` in ``[0, 1]`` where ``1.0`` is visible
+    unoccluded face skin and ``0.0`` is occluded / non-face (with ``borderValue=1.0`` outside
+    the 256x256 affine crop so pixels outside the crop are never falsely marked occluded).
+    """
+    h, w = frame_rgb.shape[:2]
+    M = estimate_xseg_affine(pose, box, w, h)
+    frame_bgr = frame_rgb[:, :, ::-1]
+    xseg_crop = cv2.warpAffine(
+        frame_bgr, M, (256, 256), borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_AREA
+    )
+    xblob = np.ascontiguousarray((xseg_crop.astype(np.float32) * (1.0 / 255.0))[None, ...], dtype=np.float32)
+    t0 = time.perf_counter()
+    with ONNX_LOCK:
+        xseg.setInput(xblob)
+        xout = xseg.forward()
+    if timings is not None:
+        timings.setdefault("xseg", []).append((time.perf_counter() - t0) * 1000.0)
+
+    xmask = np.squeeze(xout)
+    if xmask.ndim != 2 or not np.all(np.isfinite(xmask)):
+        ones = np.ones((h, w), dtype=np.float32)
+        return ones, ones
+    xmask = np.clip(xmask.astype(np.float32), 0.0, 1.0)
+    # Match FaceFusion's proven erosion-cleanup: pulls visible face slightly back from
+    # occluder boundaries instead of dilating face over fingers/props.
+    if blur_sigma > 0.0:
+        xmask_clean = np.clip((cv2.GaussianBlur(xmask, (0, 0), float(blur_sigma)) - 0.5) * 2.0, 0.0, 1.0)
+    else:
+        xmask_clean = xmask
+
+    inv_M = cv2.invertAffineTransform(M)
+    xmask_clean_full = cv2.warpAffine(
+        xmask_clean, inv_M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1.0
+    )
+    xmask_raw_full = cv2.warpAffine(
+        xmask, inv_M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1.0
+    )
+    return np.clip(xmask_clean_full, 0.0, 1.0), np.clip(xmask_raw_full, 0.0, 1.0)
+
+
+def build_face_convex_hull(
+    h: int,
+    w: int,
+    fg_u8: np.ndarray | None,
+    box: np.ndarray,
+    pose,
+) -> np.ndarray:
+    """Build a convex face-interior region bridging across any foreground occluder."""
+    hull_u8 = build_landmark_face_fallback(h, w, box, pose)
+    if fg_u8 is not None and fg_u8.any():
+        nz = cv2.findNonZero(fg_u8)
+        if nz is not None and len(nz) >= 3:
+            fg_hull = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillConvexPoly(fg_hull, cv2.convexHull(nz), 255)
+            hull_u8 = np.maximum(hull_u8, fg_hull)
+    return hull_u8
+
+
+def extract_xseg_occluder_mask(
+    fg_u8: np.ndarray,
+    hair_u8: np.ndarray,
+    face_hull_u8: np.ndarray,
+    xmask_full: np.ndarray,
+    face_scale: float,
+) -> np.ndarray:
+    """Extract a high-recall, low-false-positive occluder probability map in ``[0, 1]``.
+
+    Combines two complementary cues:
+    1. Skin-toned / general occluders inside ``fg_u8`` (hands, fingers, arms, props) where
+       ``xmask_full < 0.50``, keeping connected components touching the eroded inner face
+       so outer-jaw perimeter jitter does not false-trigger.
+    2. Non-skin foreign occluders (mics, phones, cups, sleeves, dark bars) cutting inside
+       the eroded ``face_hull_u8`` where ``fg_u8 == 0`` and ``hair_u8 == 0`` and ``xmask_full < 0.60``.
+    """
+    h, w = fg_u8.shape[:2]
+    fscale = max(float(face_scale), 24.0)
+
+    occ_bin = np.zeros((h, w), dtype=np.uint8)
+
+    # Cue 1: occluders overlapping parsed face skin (crucial for skin-toned hands/fingers)
+    if fg_u8.any():
+        r_in = max(2, min(8, int(round(0.022 * fscale))))
+        eker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_in + 1, 2 * r_in + 1))
+        fg_inner = cv2.erode(fg_u8, eker)
+        raw_skin_occ = ((fg_u8 > 0) & (xmask_full < 0.50)).astype(np.uint8) * 255
+        if raw_skin_occ.any():
+            if fg_inner.any():
+                skin_occ = _keep_components_touching_seed(raw_skin_occ, fg_inner)
+            else:
+                skin_occ = raw_skin_occ
+            occ_bin = np.maximum(occ_bin, skin_occ)
+
+    # Cue 2: non-skin objects cutting inside the face convex hull (mics, cups, dark bars, cloth)
+    if face_hull_u8.any():
+        r_hull = max(2, min(10, int(round(0.030 * fscale))))
+        hker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_hull + 1, 2 * r_hull + 1))
+        hull_inner = cv2.erode(face_hull_u8, hker)
+        nonskin_occ = (
+            (hull_inner > 0) & (fg_u8 == 0) & (hair_u8 == 0) & (xmask_full < 0.60)
+        ).astype(np.uint8) * 255
+        if nonskin_occ.any():
+            # Grow slightly back to full face_hull boundary inside non-face/non-hair pixels
+            expand_zone = ((face_hull_u8 > 0) & (fg_u8 == 0) & (hair_u8 == 0) & (xmask_full < 0.60)).astype(np.uint8) * 255
+            nonskin_full = _keep_components_touching_seed(expand_zone, nonskin_occ)
+            occ_bin = np.maximum(occ_bin, nonskin_full)
+
+    if not occ_bin.any():
+        return np.zeros((h, w), dtype=np.float32)
+
+    # Remove tiny isolated speckle noise (< ~0.08% of face area, minimum 16px)
+    min_area = max(16, int(round(0.0008 * fscale * fscale)))
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(occ_bin, connectivity=8)
+    clean_u8 = np.zeros((h, w), dtype=np.uint8)
+    for lbl in range(1, num_lbl):
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area:
+            clean_u8[labels == lbl] = 255
+    if not clean_u8.any():
+        return np.zeros((h, w), dtype=np.float32)
+
+    # Soft probability ramp aligned to XSeg confidence inside a small 3px support around clean_u8
+    support = cv2.dilate(clean_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    prob = np.clip((0.58 - xmask_full) / 0.36, 0.0, 1.0).astype(np.float32)
+    prob[clean_u8 > 0] = np.maximum(prob[clean_u8 > 0], 0.85)
+    prob[support == 0] = 0.0
+    return np.clip(prob, 0.0, 1.0)
+
+
 def segment_face_frame_seamless(
     frame_rgb: np.ndarray,
     box: np.ndarray,
@@ -373,15 +560,18 @@ def segment_face_frame_seamless(
     hairline_inpaint_px: int = 16,
     timings: dict[str, list[float]] | None = None,
     debug_out: dict[str, np.ndarray] | None = None,
+    parsed_maps: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    xmask_full: np.ndarray | None = None,
+    external_occluder: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute hairline-seamless ``(seamless_fg_float, strict_keepout_float)`` in ``[0, 1]``.
 
     When ``hairline_inpaint_px > 0``, pushes the mask boundary away from the high-contrast
-    hair-meets-skin contact line into the adjacent BiSeNet hair interior (including enclosed
+    hair-meets-skin contact line into the adjacent hair interior (including enclosed
     forehead bangs/wisps) so diffusion regenerates the hairline as one unified spatiotemporal
     surface, while strictly excluding ears, earrings, neck, necklace, shirt collar, hat, and
-    XSeg foreground occluders. When ``hairline_inpaint_px <= 0``, produces the exact strict
-    face-only mask.
+    foreground occluders (from XSeg / SAM 2.1). When ``hairline_inpaint_px <= 0``, produces
+    the exact strict face-only mask.
     """
     h, w = frame_rgb.shape[:2]
     fw = max(float(box[2] - box[0]), 16.0)
@@ -392,7 +582,12 @@ def segment_face_frame_seamless(
     hair_full = np.zeros((h, w), dtype=np.float32)
     fg_u8: np.ndarray | None = None
 
-    if bisenet is not None:
+    if parsed_maps is not None:
+        fg_proj, hair_full, strict_ko_full = parsed_maps
+        fg_cand = (fg_proj >= 0.5).astype(np.uint8) * 255
+        if int((fg_cand > 0).sum()) >= 32:
+            fg_u8 = filter_primary_face_components(fg_cand, box, h, w)
+    elif bisenet is not None:
         crop512, coords = crop_face_square_with_coords(
             frame_rgb, box, out_size=512, pad_scale=1.75, cy_shift_ratio=-0.10
         )
@@ -431,36 +626,32 @@ def segment_face_frame_seamless(
         fg_u8 = build_landmark_face_fallback(h, w, box, pose)
         fg_u8[(strict_ko_u8 > 0) | (hair_u8 > 0)] = 0
 
-    # Optional XSeg foreground occluder exclusion (hands, cups, microphones, etc.)
-    if exclude_occluders and xseg is not None:
-        M = estimate_xseg_affine(pose, box, w, h)
-        frame_bgr = frame_rgb[:, :, ::-1]
-        xseg_crop = cv2.warpAffine(
-            frame_bgr, M, (256, 256), borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_LINEAR
-        )
-        xblob = np.ascontiguousarray((xseg_crop.astype(np.float32) * (1.0 / 255.0))[None, ...], dtype=np.float32)
-        t0 = time.perf_counter()
-        with ONNX_LOCK:
-            xseg.setInput(xblob)
-            xout = xseg.forward()
-        if timings is not None:
-            timings.setdefault("xseg", []).append((time.perf_counter() - t0) * 1000.0)
+    face_hull_u8 = build_face_convex_hull(h, w, fg_u8, box, pose)
 
-        xmask = np.squeeze(xout)
-        if xmask.ndim == 2 and np.all(np.isfinite(xmask)):
-            xmask = np.clip(xmask.astype(np.float32), 0.0, 1.0)
-            xker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-            xmask_safe = cv2.dilate(xmask, xker)
-            inv_M = cv2.invertAffineTransform(M)
-            xmask_full = cv2.warpAffine(
-                xmask_safe, inv_M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1.0
-            )
-            occluded = (fg_u8 > 0) & (xmask_full <= 0.28)
-            if occluded.any():
-                fg_u8 = fg_u8.copy()
-                fg_u8[occluded] = 0
-                strict_ko_u8[occluded] = 1
-                hair_u8[occluded] = 0
+    # Save unoccluded face core for optional Dual-Layer Stage 3 outer-boundary compositing.
+    fg_before_occ_u8 = fg_u8.copy()
+    occ_prob = np.zeros((h, w), dtype=np.float32)
+
+    # Foreground occluder exclusion (hands, fingers, cups, microphones, another person's body, etc.)
+    if exclude_occluders:
+        if xmask_full is None and xseg is not None:
+            xmask_full, _ = run_xseg_frame(frame_rgb, box, pose, xseg, timings=timings)
+        if xmask_full is not None:
+            occ_prob = extract_xseg_occluder_mask(fg_u8, hair_u8, face_hull_u8, xmask_full, face_scale)
+        if external_occluder is not None:
+            ext = external_occluder.astype(np.float32)
+            if ext.shape[0] != h or ext.shape[1] != w:
+                ext = cv2.resize(ext, (w, h), interpolation=cv2.INTER_LINEAR)
+            occ_prob = np.maximum(occ_prob, np.clip(ext, 0.0, 1.0))
+
+        occluded = occ_prob >= 0.45
+        if occluded.any():
+            fg_u8 = fg_u8.copy()
+            fg_u8[occluded] = 0
+            strict_ko_u8 = strict_ko_u8.copy()
+            strict_ko_u8[occluded] = 1
+            hair_u8 = hair_u8.copy()
+            hair_u8[occluded] = 0
 
     face_core_u8 = fg_u8.copy()
 
@@ -474,10 +665,11 @@ def segment_face_frame_seamless(
         base_face = cv2.dilate(base_face, dker)
         base_face[(strict_ko_u8 > 0) | (hair_u8 > 0)] = 0
 
-    # Step 5: Hairline Transition Band inside BiSeNet hair pixels adjacent to the face.
+    # Step 5: Hairline Transition Band inside hair pixels adjacent to the face.
     hair_transition = np.zeros((h, w), dtype=np.uint8)
     seamless_u8 = base_face.copy()
 
+    # Build helper for seamless hairline expansion (also used for outer unoccluded boundary)
     if int(hairline_inpaint_px) > 0 and face_core_u8.any() and hair_u8.any():
         res_scale = min(h, w) / 480.0
         r_hair_raw = int(round(float(hairline_inpaint_px) * res_scale))
@@ -525,11 +717,20 @@ def segment_face_frame_seamless(
         hair_transition = ((seamless_u8 > 0) & (base_face == 0) & (hair_u8 > 0)).astype(np.uint8) * 255
 
     if debug_out is not None:
+        # Outer seamless face mask BEFORE punching sharp interior occluder holes so Stage 3
+        # can apply soft outer-boundary feathering + razor-sharp HD occluder paste-back.
+        outer_u8 = np.maximum(seamless_u8, (face_hull_u8 & (occ_prob >= 0.45).astype(np.uint8) * 255))
+        outer_u8 = np.maximum(outer_u8, fg_before_occ_u8)
+        # Still respect static non-occluder keepouts (ears, neck, collar, hat)
+        static_ko = (strict_ko_full >= 0.5)
+        outer_u8[static_ko] = 0
         debug_out["face_core"] = (face_core_u8 > 127).astype(np.float32)
         debug_out["base_face"] = (base_face > 127).astype(np.float32)
         debug_out["hair_mask"] = hair_u8.astype(np.float32)
         debug_out["hair_transition"] = (hair_transition > 127).astype(np.float32)
         debug_out["strict_keepout"] = strict_ko_u8.astype(np.float32)
+        debug_out["occluder_prob"] = occ_prob
+        debug_out["outer_unoccluded_face"] = (outer_u8 > 127).astype(np.float32)
 
     return (seamless_u8 > 127).astype(np.float32), strict_ko_u8.astype(np.float32)
 

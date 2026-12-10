@@ -60,9 +60,12 @@ from .gen_faceswap import (
 )
 from .masking import (
     blockify_mask,
+    blockify_mask_occlusion_aware,
     build_body_mask,
+    build_face_convex_hull,
     build_head_mask,
     crop_face_square,
+    filter_primary_face_components,
     get_cached_onnx_net,
     plan_shot_windows,
     recommended_window_frames,
@@ -70,6 +73,15 @@ from .masking import (
     segment_face_frame_seamless,
     slice_pad_within_shot,
     temporal_smooth_masks_by_shot,
+)
+from .occlusion import (
+    _sparse_hd_from_gen_occluders,
+    detect_segment_occlusions,
+    find_sam2_model_dir,
+    heal_occluded_face_crops,
+    parse_segment_faces_gpu,
+    score_frame_unoccluded_xseg,
+    track_occluders_sam2_hd,
 )
 from .shot_identity import (
     ArcFaceMatcher,
@@ -723,7 +735,23 @@ def _stream_scan_shots_and_lock_target(
             })
             continue
 
-        best = max(matched, key=lambda c: c["quality"] + c.get("sim", 0.0) * 0.5)
+        # Penalize occluded anchor candidates (<= 4 XSeg checks/shot) so Stage 1 Qwen-Image 2.1
+        # never picks a frame with a hand/mic/prop covering the face as the shot identity anchor.
+        matched_sorted = sorted(matched, key=lambda c: c["quality"] + c.get("sim", 0.0) * 0.5, reverse=True)
+        top_cands = matched_sorted[: min(4, len(matched_sorted))]
+        xseg_anchor_net = get_cached_onnx_net("WAN_ANIMATE_XSEG_ONNX", "xseg_3.onnx") if len(top_cands) > 1 else None
+        if xseg_anchor_net is not None:
+            for c in top_cands:
+                rgb_c = sampled_frames.get(int(c["frame_idx"]))
+                if rgb_c is not None:
+                    vis = score_frame_unoccluded_xseg(rgb_c, c.get("lm5"), c["box"], xseg_net=xseg_anchor_net)
+                    c["vis_score"] = vis
+                    c["anchor_score"] = (c["quality"] + c.get("sim", 0.0) * 0.5) * (0.25 + 0.75 * vis)
+                else:
+                    c["anchor_score"] = c["quality"] + c.get("sim", 0.0) * 0.5
+            best = max(top_cands, key=lambda c: c["anchor_score"])
+        else:
+            best = matched_sorted[0]
         best_idx = int(best["frame_idx"])
         segments.append({
             "shot_id": shot_id,
@@ -995,6 +1023,27 @@ class WanStreamShotPlanAndAnchors:
         return (plan, preview_batch, int(width), int(height), int(n_frames), float(out_fps))
 
 
+def _bridge_occlusion_gaps(valid_idxs: list[int], n: int, interior_max_gap: int = 36, edge_max_gap: int = 12) -> list[bool]:
+    """Bridge temporary DWPose face-detection dropouts caused by heavy foreground occlusions."""
+    has_p = [False] * n
+    if not valid_idxs:
+        return has_p
+    for v in valid_idxs:
+        has_p[v] = True
+    # Interior gaps bounded on both sides inside the same shot (e.g. hand/object passing for ~1s)
+    for a, b in zip(valid_idxs, valid_idxs[1:]):
+        if b - a <= interior_max_gap:
+            for k in range(a + 1, b):
+                has_p[k] = True
+    # Short one-sided leading/trailing margins
+    first_v, last_v = valid_idxs[0], valid_idxs[-1]
+    for k in range(max(0, first_v - edge_max_gap), first_v):
+        has_p[k] = True
+    for k in range(last_v + 1, min(n, last_v + edge_max_gap + 1)):
+        has_p[k] = True
+    return has_p
+
+
 def _preprocess_streaming_segment(
     src_frames_u8: list[np.ndarray],
     gen_w: int,
@@ -1007,16 +1056,17 @@ def _preprocess_streaming_segment(
     id_threshold: float,
     auto_lock_identity: bool,
     dwpose_device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run DWPose + identity-locked mask building on a single bounded segment (~150-221f)."""
+    occlusion_mode: str = "auto_sam2",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[np.ndarray | None]]:
+    """Run DWPose + identity-locked GPU face parsing + SAM 2.1/XSeg occlusion tracking on a segment."""
     from . import (
-        _has_nearby_person,
         _interpolate_and_smooth_boxes_segment,
         _load_dwpose,
         _select_primary_pose_spatial,
     )
 
     n = len(src_frames_u8)
+    out_h, out_w = src_frames_u8[0].shape[:2]
     frames_gen = [_resize_rgb_u8(f, gen_w, gen_h) for f in src_frames_u8]
 
     det, draw_poses = _load_dwpose(dwpose_device)
@@ -1087,61 +1137,207 @@ def _preprocess_streaming_segment(
 
     valid_idxs = [i for i, ok in enumerate(has_person) if ok]
     if valid_idxs:
-        for i in range(n):
-            if not has_person[i] and _has_nearby_person(valid_idxs, i, max_gap=10):
-                has_person[i] = True
+        has_person = _bridge_occlusion_gaps(valid_idxs, n, interior_max_gap=36, edge_max_gap=12)
 
     smooth_boxes = _interpolate_and_smooth_boxes_segment(raw_boxes, gen_w, gen_h, sigma=2.0)
 
-    resolved_block = resolve_block_size(mode, 0)
+    resolved_block = resolve_block_size(mode, "auto")
     eff_hairline_px = int(hairline_inpaint_px) if int(hairline_inpaint_px) > 0 else max(8, int(round(min(gen_w, gen_h) * 0.02)))
+    occ_mode = str(occlusion_mode or "auto_sam2").lower()
+    use_occlusion = occ_mode in ("auto_sam2", "xseg_bisenet")
+    use_sam2 = occ_mode == "auto_sam2" and find_sam2_model_dir() is not None
 
+    # 1. Face parsing (GPU SegFormer-B5 preferred -> ~13x faster than CPU BiSeNet fallback)
+    need_parsing = (mode == "face") or use_occlusion
+    parsed_gpu: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] | None = None
     bisenet_net = None
-    xseg_net = None
-    if mode == "face":
-        bisenet_net = get_cached_onnx_net("bisenet")
-        xseg_net = get_cached_onnx_net("xseg")
+    if need_parsing:
+        parsed_gpu = parse_segment_faces_gpu(
+            frames_gen=frames_gen,
+            smooth_boxes=smooth_boxes,
+            has_person=has_person,
+            device=dwpose_device,
+            batch_size=16,
+            interrupt_fn=model_management.throw_exception_if_processing_interrupted,
+        )
+        if parsed_gpu is None:
+            bisenet_net = get_cached_onnx_net("WAN_ANIMATE_BISENET_ONNX", "bisenet_resnet_34.onnx")
 
-    raw_masks: list[np.ndarray] = []
-    keepouts: list[np.ndarray | None] = []
+    # Build per-frame parsed face / hair / convex-hull maps for occlusion detection & masking
+    fg_masks_gen: list[np.ndarray] = []
+    hair_masks_gen: list[np.ndarray] = []
+    face_hulls_gen: list[np.ndarray] = []
+    parsed_maps_all: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = [None] * n
+
     prev_threads = cv2.getNumThreads()
     try:
-        cv2.setNumThreads(min(4, max(1, os.cpu_count() or 1)))
+        cv2.setNumThreads(min(8, max(4, os.cpu_count() or 8)))
+        for idx in range(n):
+            if not has_person[idx]:
+                z_u8 = np.zeros((gen_h, gen_w), dtype=np.uint8)
+                fg_masks_gen.append(z_u8)
+                hair_masks_gen.append(z_u8)
+                face_hulls_gen.append(z_u8)
+                continue
+
+            pmap = parsed_gpu[idx] if parsed_gpu is not None else None
+            if pmap is None and bisenet_net is not None:
+                from .masking import (
+                    BISENET_FACE_FG,
+                    BISENET_HAIR,
+                    BISENET_MEAN,
+                    BISENET_STD,
+                    BISENET_STRICT_KEEPOUT,
+                    ONNX_LOCK,
+                    crop_face_square_with_coords,
+                    project_crop_to_frame,
+                )
+
+                crop512, coords = crop_face_square_with_coords(
+                    frames_gen[idx], smooth_boxes[idx], out_size=512, pad_scale=1.75, cy_shift_ratio=-0.10
+                )
+                inp = (crop512.astype(np.float32) * (1.0 / 255.0) - BISENET_MEAN) / BISENET_STD
+                blob = np.ascontiguousarray(inp.transpose(2, 0, 1)[None, ...], dtype=np.float32)
+                with ONNX_LOCK:
+                    bisenet_net.setInput(blob)
+                    bout = bisenet_net.forward()
+                cls_map = bout[0].argmax(axis=0).astype(np.uint8)
+                fg_512 = np.isin(cls_map, BISENET_FACE_FG).astype(np.uint8)
+                hair_512 = np.isin(cls_map, BISENET_HAIR).astype(np.uint8)
+                ko_512 = np.isin(cls_map, BISENET_STRICT_KEEPOUT).astype(np.uint8)
+                if fg_512.any():
+                    fg_512 = cv2.morphologyEx(fg_512, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+                    fg_512[(ko_512 > 0) | (hair_512 > 0)] = 0
+                pmap = (
+                    project_crop_to_frame(fg_512, gen_h, gen_w, coords),
+                    project_crop_to_frame(hair_512, gen_h, gen_w, coords),
+                    project_crop_to_frame(ko_512, gen_h, gen_w, coords),
+                )
+
+            parsed_maps_all[idx] = pmap
+            if pmap is not None:
+                fg_p, hair_p, ko_p = pmap
+                fg_cand = (fg_p >= 0.5).astype(np.uint8) * 255
+                fg_u8 = (
+                    filter_primary_face_components(fg_cand, smooth_boxes[idx], gen_h, gen_w)
+                    if int((fg_cand > 0).sum()) >= 32
+                    else np.zeros((gen_h, gen_w), dtype=np.uint8)
+                )
+                hair_u8 = ((hair_p >= 0.5) & (ko_p < 0.5)).astype(np.uint8)
+            else:
+                fg_u8 = np.zeros((gen_h, gen_w), dtype=np.uint8)
+                hair_u8 = np.zeros((gen_h, gen_w), dtype=np.uint8)
+
+            hull_u8 = build_face_convex_hull(gen_h, gen_w, fg_u8 if fg_u8.any() else None, smooth_boxes[idx], primary_poses[idx])
+            fg_masks_gen.append(fg_u8)
+            hair_masks_gen.append(hair_u8)
+            face_hulls_gen.append(hull_u8)
+
+        # 2. Multi-signal foreground occlusion detection (XSeg + SegFormer interior holes + DWPose hands/people)
+        #    + SAM 2.1 Video HD ROI temporal tracking
+        occ_gen_list: list[np.ndarray] = [np.zeros((gen_h, gen_w), dtype=np.float32) for _ in range(n)]
+        occ_hd_list: list[np.ndarray | None] = [None] * n
+        xmasks_gen: list[np.ndarray | None] = [None] * n
+
+        if use_occlusion:
+            xseg_net = get_cached_onnx_net("WAN_ANIMATE_XSEG_ONNX", "xseg_3.onnx")
+            occ_seeds, xmasks_gen, pose_seed_pts = detect_segment_occlusions(
+                frames_gen=frames_gen,
+                smooth_boxes=smooth_boxes,
+                primary_poses=primary_poses,
+                all_poses=all_poses,
+                has_person=has_person,
+                fg_masks_gen=fg_masks_gen,
+                hair_masks_gen=hair_masks_gen,
+                face_hulls_gen=face_hulls_gen,
+                xseg_net=xseg_net,
+                use_sam2=use_sam2,
+                interrupt_fn=model_management.throw_exception_if_processing_interrupted,
+            )
+            if use_sam2:
+                occ_gen_list, occ_hd_list = track_occluders_sam2_hd(
+                    src_frames_u8=src_frames_u8,
+                    gen_w=gen_w,
+                    gen_h=gen_h,
+                    smooth_boxes=smooth_boxes,
+                    has_person=has_person,
+                    fg_masks_gen=fg_masks_gen,
+                    occ_seeds_gen=occ_seeds,
+                    xmasks_gen=xmasks_gen,
+                    pose_seed_pts_gen=pose_seed_pts,
+                    device=dwpose_device,
+                    interrupt_fn=model_management.throw_exception_if_processing_interrupted,
+                )
+            else:
+                occ_gen_list = occ_seeds
+                occ_hd_list = _sparse_hd_from_gen_occluders(occ_gen_list, out_w, out_h)
+
+        # 3. Build Dual-Layer masks:
+        #    - outer_masks: full face/head outer silhouette (for smooth Stage 3 outer feathering
+        #      and Stage 2 under-occluder rim painting with zero old-face halo)
+        #    - static_keepouts: ears/neck/collar/hat (never feathered over)
+        raw_outer_masks: list[np.ndarray] = []
+        static_keepouts: list[np.ndarray | None] = []
+
         for idx in range(n):
             model_management.throw_exception_if_processing_interrupted()
             if not has_person[idx]:
-                raw_masks.append(np.zeros((gen_h, gen_w), dtype=np.float32))
-                keepouts.append(None)
+                raw_outer_masks.append(np.zeros((gen_h, gen_w), dtype=np.float32))
+                static_keepouts.append(None)
                 continue
             if mode == "face":
+                dbg: dict[str, np.ndarray] = {}
                 m_f32, ko_f32 = segment_face_frame_seamless(
                     frames_gen[idx],
                     smooth_boxes[idx],
                     primary_poses[idx],
-                    bisenet_net=bisenet_net,
-                    xseg_net=xseg_net,
+                    bisenet=None,
+                    xseg=None,
+                    exclude_occluders=use_occlusion,
+                    mask_pad=float(mask_pad),
                     hairline_inpaint_px=eff_hairline_px,
-                    pad_scale=float(mask_pad),
+                    debug_out=dbg,
+                    parsed_maps=parsed_maps_all[idx],
+                    xmask_full=xmasks_gen[idx],
+                    external_occluder=occ_gen_list[idx] if use_occlusion else None,
                 )
-                raw_masks.append(m_f32)
-                keepouts.append(ko_f32)
+                outer_m = dbg.get("outer_unoccluded_face", m_f32)
+                raw_outer_masks.append(outer_m)
+                pmap = parsed_maps_all[idx]
+                static_keepouts.append((pmap[2] >= 0.5).astype(np.float32) if pmap is not None else ko_f32)
             elif mode == "body":
                 raw_u8 = build_body_mask(gen_h, gen_w, smooth_boxes[idx], primary_poses[idx], pad_scale=float(mask_pad))
-                raw_masks.append((raw_u8 > 127).astype(np.float32))
-                keepouts.append(None)
+                raw_outer_masks.append((raw_u8 > 127).astype(np.float32))
+                static_keepouts.append(None)
             else:
                 raw_u8 = build_head_mask(
                     gen_h, gen_w, smooth_boxes[idx], primary_poses[idx], pad_scale=float(mask_pad), full_neck=False
                 )
-                raw_masks.append((raw_u8 > 127).astype(np.float32))
-                keepouts.append(None)
+                raw_outer_masks.append((raw_u8 > 127).astype(np.float32))
+                static_keepouts.append(None)
     finally:
         cv2.setNumThreads(prev_threads)
 
-    smoothed_masks = temporal_smooth_masks_by_shot(
-        raw_masks, keepouts, has_person, smooth_boxes, shots=[(0, n)]
+    smoothed_outer = temporal_smooth_masks_by_shot(
+        raw_outer_masks, static_keepouts, has_person, smooth_boxes, shots=[(0, n)]
     )
-    del raw_masks, keepouts
+    del raw_outer_masks, static_keepouts, parsed_maps_all, parsed_gpu, fg_masks_gen, hair_masks_gen, xmasks_gen
+
+    # 4. Crop 512x512 face_video and stabilize heavily occluded frames so Wan 2.2 face_encoder stays clean
+    face_crops_u8: list[np.ndarray] = [
+        crop_face_square(frames_gen[idx], smooth_boxes[idx], out_size=512, pad_scale=float(face_crop_scale))
+        for idx in range(n)
+    ]
+    if use_occlusion:
+        face_crops_u8, _ = heal_occluded_face_crops(
+            face_crops_u8=face_crops_u8,
+            smooth_boxes=smooth_boxes,
+            occ_gen_list=occ_gen_list,
+            face_hulls_gen=face_hulls_gen,
+            has_person=has_person,
+            face_crop_scale=float(face_crop_scale),
+        )
+    del face_hulls_gen
 
     pose_out = np.empty((n, gen_h, gen_w, 3), dtype=np.float32)
     face_out = np.empty((n, 512, 512, 3), dtype=np.float32)
@@ -1154,22 +1350,32 @@ def _preprocess_streaming_segment(
         frames_gen[idx] = None
         pose = primary_poses[idx]
         box = smooth_boxes[idx]
+        fscale = max(float(box[2] - box[0]), float(box[3] - box[1]), 24.0)
 
         pose_rgb = (
             draw_poses([pose], gen_h, gen_w, draw_body=True, draw_hand=True, draw_face=False)
             if pose is not None
             else np.zeros((gen_h, gen_w, 3), dtype=np.uint8)
         )
-        face_rgb = crop_face_square(frame, box, out_size=512, pad_scale=float(face_crop_scale))
+        face_rgb = face_crops_u8[idx]
+        face_crops_u8[idx] = None
 
-        sm = smoothed_masks[idx]
-        smoothed_masks[idx] = None
+        sm = smoothed_outer[idx]
+        smoothed_outer[idx] = None
+        occ_f = occ_gen_list[idx] if use_occlusion else None
+        occ_gen_list[idx] = None
+
         if not has_person[idx] or not np.any(sm > 0.01):
             mask_u8 = np.zeros((gen_h, gen_w), dtype=np.uint8)
             soft_f = np.zeros((gen_h, gen_w), dtype=np.float32)
         else:
             bin_u8 = (sm >= 0.45).astype(np.uint8) * 255
-            mask_u8 = blockify_mask(bin_u8, block=resolved_block)
+            if use_occlusion and occ_f is not None and np.any(occ_f > 0.35):
+                mask_u8 = blockify_mask_occlusion_aware(
+                    bin_u8, occluder_f32=occ_f, block=resolved_block, face_scale=fscale
+                )
+            else:
+                mask_u8 = blockify_mask(bin_u8, block=resolved_block)
             soft_f = cv2.GaussianBlur(sm.astype(np.float32), (0, 0), sigmaX=1.2, sigmaY=1.2)
             soft_f = np.clip(soft_f, 0.0, 1.0)
 
@@ -1181,13 +1387,14 @@ def _preprocess_streaming_segment(
         mask_out[idx] = (mask_u8 > 127).astype(np.float32)
         soft_mask_out[idx] = soft_f
 
-    del frames_gen, smoothed_masks
+    del frames_gen, smoothed_outer, face_crops_u8, occ_gen_list
     return (
         torch.from_numpy(pose_out),
         torch.from_numpy(face_out),
         torch.from_numpy(bg_out),
         torch.from_numpy(mask_out),
         torch.from_numpy(soft_mask_out),
+        occ_hd_list,
     )
 
 
@@ -1257,8 +1464,9 @@ def _run_relayvsr_segment(
     blend_feather: int,
     seed: int,
     pbar: comfy.utils.ProgressBar | None = None,
+    occluder_hd_seg: list[np.ndarray | None] | None = None,
 ) -> torch.Tensor:
-    """Run Stage 3 RelayVSR 2x + GPU HD outside-mask composite on a single segment."""
+    """Run Stage 3 RelayVSR 2x + GPU HD outside-mask & foreground-occluder composite on a segment."""
     total = int(gen_seg.shape[0])
     if total == 0:
         return gen_seg
@@ -1267,7 +1475,9 @@ def _run_relayvsr_segment(
         out = gen_seg[:, :, :, :3].detach().to("cpu", dtype=torch.float32).clone().contiguous()
         if preserve_outside_mask:
             src_t = torch.from_numpy(np.stack(src_seg_u8, axis=0)).to(dtype=torch.float32).mul_(1.0 / 255.0)
-            out = _composite_preserve_outside_inplace(out, src_t, soft_mask_seg, int(blend_feather))
+            out = _composite_preserve_outside_inplace(
+                out, src_t, soft_mask_seg, int(blend_feather), occluder_hd_list=occluder_hd_seg
+            )
             del src_t
         if pbar is not None:
             pbar.update(1)
@@ -1336,7 +1546,9 @@ def _run_relayvsr_segment(
 
     if preserve_outside_mask:
         src_t = torch.from_numpy(np.stack(src_seg_u8, axis=0)).to(dtype=torch.float32).mul_(1.0 / 255.0)
-        full_up = _composite_preserve_outside_inplace(full_up, src_t, soft_mask_seg, int(blend_feather))
+        full_up = _composite_preserve_outside_inplace(
+            full_up, src_t, soft_mask_seg, int(blend_feather), occluder_hd_list=occluder_hd_seg
+        )
         del src_t
     return full_up
 
@@ -1366,14 +1578,14 @@ class WanStreamGoldenFaceSwap:
                 "vsr_model": ("MODEL",),
                 "vsr_vae": ("VAE",),
                 "mode": (
-                    ["head", "face", "body"],
+                    ["face", "head", "body"],
                     {
-                        "default": "head",
-                        "tooltip": "head=整头+发丝一体重绘（零发际线割裂且跳过 CPU BiSeNet/XSeg）；face=仅脸部精保原长发/衣领/前景手",
+                        "default": "face",
+                        "tooltip": "face=仅脸部+发际线过渡，精保原长发/耳朵/衣领/前景遮挡物（推荐）；head=整头重绘（开启 occlusion_mode 后同样保护手/物体遮挡）",
                     },
                 ),
-                "mask_pad": ("FLOAT", {"default": 1.12, "min": 0.90, "max": 1.50, "step": 0.02}),
-                "face_crop_scale": ("FLOAT", {"default": 1.65, "min": 1.20, "max": 2.40, "step": 0.05}),
+                "mask_pad": ("FLOAT", {"default": 1.05, "min": 0.90, "max": 1.50, "step": 0.02}),
+                "face_crop_scale": ("FLOAT", {"default": 1.35, "min": 1.20, "max": 2.40, "step": 0.05}),
                 "seed": ("INT", {"default": 42, "min": 0, "max": 0xFFFFFFFFFFFFFFFF, "control_after_generate": True}),
                 "steps": ("INT", {"default": 4, "min": 1, "max": 100}),
                 "cfg": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 20.0, "step": 0.1}),
@@ -1387,7 +1599,7 @@ class WanStreamGoldenFaceSwap:
                 "vsr_chunk_frames": ("INT", {"default": 91, "min": 16, "max": 301, "step": 15}),
                 "vsr_overlap_frames": ("INT", {"default": 4, "min": 0, "max": 16, "step": 1}),
                 "preserve_outside_mask": ("BOOLEAN", {"default": True}),
-                "blend_feather": ("INT", {"default": 24, "min": 0, "max": 96, "step": 2}),
+                "blend_feather": ("INT", {"default": 20, "min": 0, "max": 96, "step": 2}),
                 "segment_windows": (
                     "INT",
                     {
@@ -1403,7 +1615,14 @@ class WanStreamGoldenFaceSwap:
                 "keep_audio": ("BOOLEAN", {"default": True}),
             },
             "optional": {
-                "hairline_inpaint_px": ("INT", {"default": 0, "min": 0, "max": 48, "step": 2}),
+                "hairline_inpaint_px": ("INT", {"default": 16, "min": 0, "max": 48, "step": 2}),
+                "occlusion_mode": (
+                    ["auto_sam2", "xseg_bisenet", "off"],
+                    {
+                        "default": "auto_sam2",
+                        "tooltip": "面部遮挡保护：auto_sam2=GPU SegFormer+XSeg+DWPose+SAM 2.1 高清追踪前景回贴+face_video稳定（推荐）；xseg_bisenet=轻量级遮挡保护；off=关闭",
+                    },
+                ),
             },
         }
 
@@ -1444,7 +1663,8 @@ class WanStreamGoldenFaceSwap:
         filename_prefix,
         crf,
         keep_audio,
-        hairline_inpaint_px=0,
+        hairline_inpaint_px=16,
+        occlusion_mode="auto_sam2",
     ):
         video_path = str(stream_plan["video_path"])
         frame_indices: list[int] = list(stream_plan["frame_indices"])
@@ -1592,8 +1812,8 @@ class WanStreamGoldenFaceSwap:
                         # 1. Read ONLY this bounded segment (~150-221f) from disk/ring-buffer.
                         src_seg_u8 = reader.read_range(seg_start, seg_end)
 
-                        # 2. Preprocess ONLY this segment (DWPose + masks, immediately frees DWPose).
-                        pose_seg, face_seg, bg_seg, mask_seg, soft_mask_seg = _preprocess_streaming_segment(
+                        # 2. Preprocess ONLY this segment (DWPose + GPU SegFormer + SAM 2.1/XSeg occlusion tracking).
+                        prep_res = _preprocess_streaming_segment(
                             src_frames_u8=src_seg_u8,
                             gen_w=gen_w,
                             gen_h=gen_h,
@@ -1605,7 +1825,13 @@ class WanStreamGoldenFaceSwap:
                             id_threshold=id_threshold,
                             auto_lock_identity=auto_lock_identity,
                             dwpose_device=dwpose_device,
+                            occlusion_mode=str(occlusion_mode),
                         )
+                        if len(prep_res) == 6:
+                            pose_seg, face_seg, bg_seg, mask_seg, soft_mask_seg, occ_hd_seg = prep_res
+                        else:
+                            pose_seg, face_seg, bg_seg, mask_seg, soft_mask_seg = prep_res
+                            occ_hd_seg = None
                         pbar.update(1)
 
                         # 3. Stage 2: Run the windows belonging to this segment with exact prev_tail carry.
@@ -1693,7 +1919,7 @@ class WanStreamGoldenFaceSwap:
                         gen_seg = torch.cat(seg_chunks, dim=0)[:seg_len]
                         del seg_chunks
 
-                        # 4. Stage 3: RelayVSR 2x + HD outside-mask composite ONLY on this segment.
+                        # 4. Stage 3: RelayVSR 2x + HD outside-mask & foreground-occluder composite ONLY on this segment.
                         up_seg = _run_relayvsr_segment(
                             vsr_model=vsr_model,
                             vsr_vae=vsr_vae,
@@ -1708,9 +1934,10 @@ class WanStreamGoldenFaceSwap:
                             blend_feather=int(blend_feather),
                             seed=int(seed) + global_vsr_counter,
                             pbar=pbar,
+                            occluder_hd_seg=occ_hd_seg,
                         )
                         global_vsr_counter += 1
-                        del gen_seg, src_seg_u8, soft_mask_seg
+                        del gen_seg, src_seg_u8, soft_mask_seg, occ_hd_seg
 
                         # 5. Seamless cross-segment tail handoff directly into FFmpeg stdin.
                         if pending_up_tail is not None:

@@ -2,7 +2,7 @@
 
 MOSS_PROFILE=1 starts the profiler; MOSS_PROFILE_CALL selects which
 predict_noise call is captured (default 2, so the first step can warm up).
-Outputs go to D:\\aigc\\prof\\moss-torch-profile.{json,txt}.
+Outputs go to D:\\dev\\aigc\\prof\\moss-torch-profile.{json,txt}.
 """
 
 import os
@@ -19,7 +19,7 @@ def target_call():
 
 
 def output_base():
-    return os.environ.get("MOSS_PROFILE_PATH", r"D:\aigc\prof\moss-torch-profile")
+    return os.environ.get("MOSS_PROFILE_PATH", r"D:\dev\aigc\prof\moss-torch-profile")
 
 
 def run(fn):

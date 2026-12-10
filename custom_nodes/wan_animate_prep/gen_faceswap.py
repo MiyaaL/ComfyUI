@@ -570,8 +570,9 @@ def _composite_batch_on_device(
     out_h: int,
     out_w: int,
     device: torch.device,
+    occ_hd_b: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Mini-batched resize + strict outside-mask composite on ``device`` (CUDA or CPU)."""
+    """Mini-batched resize + strict outside-mask & HD foreground occluder composite on ``device``."""
     with torch.no_grad():
         non_blocking = device.type == "cuda"
         src_nchw = src_chunk.to(device=device, dtype=torch.float32, non_blocking=non_blocking).permute(0, 3, 1, 2)
@@ -601,6 +602,19 @@ def _composite_batch_on_device(
 
         # Strict outside-mask zero guarantee: alpha == 0.0 wherever upsampled mask <= 1e-4
         alpha_dev.masked_fill_(outside, 0.0)
+
+        # Dual-Layer HD foreground occluder composite: pastes razor-sharp original HD hands,
+        # mics, props, hair strands, or other people's limbs directly on top of the swapped face
+        # with a crisp anti-aliased edge (no 24px ghosting halo, no 8x8 latent block bleed).
+        if occ_hd_b is not None:
+            occ_dev = occ_hd_b.to(device=device, dtype=torch.float32, non_blocking=non_blocking)
+            if occ_dev.shape[2] != out_h or occ_dev.shape[3] != out_w:
+                occ_dev = F.interpolate(occ_dev, size=(out_h, out_w), mode="bilinear", align_corners=False)
+            occ_dev.clamp_(0.0, 1.0)
+            alpha_dev.mul_(1.0 - occ_dev)
+            outside = outside | (occ_dev >= 0.992)
+            del occ_dev
+
         alpha_hw1 = alpha_dev.permute(0, 2, 3, 1)
         outside_hw1 = outside.permute(0, 2, 3, 1)
         del alpha_dev, outside
@@ -619,11 +633,15 @@ def _composite_preserve_outside_inplace(
     blend_mask: torch.Tensor,
     blend_feather: int,
     batch_size: int = 8,
+    occluder_hd_list: list[np.ndarray | None] | None = None,
 ) -> torch.Tensor:
     """In-place HD outside-mask compositing with native-res feathering and mini-batched GPU blend.
 
     Preserves 0 extra full-video RAM and exact ``0.000000`` outside-mask preservation while
     automatically falling back to CPU when CUDA is unavailable or if a CUDA OOM occurs.
+    When ``occluder_hd_list`` is provided (sparse per-frame uint8 ``[0..255]`` or float32
+    ``[0..1]`` foreground occluder mattes), applies them directly at HD output resolution
+    without wide inward feathering so foreground objects retain razor-sharp edges.
     """
     total, out_h, out_w, _ = video_bhwc.shape
     if total == 0:
@@ -704,6 +722,25 @@ def _composite_preserve_outside_inplace(
         alpha_work_b = torch.from_numpy(alpha_work_np) if any_active else None
         mask_native_b = msk_chunk_cpu.unsqueeze(1) if any_active else None
 
+        occ_hd_b: torch.Tensor | None = None
+        if any_active and occluder_hd_list is not None:
+            occ_len = len(occluder_hd_list)
+            batch_occs = [
+                occluder_hd_list[min(s + k, occ_len - 1)] if occ_len > 0 else None for k in range(b)
+            ]
+            first_occ = next((o for o in batch_occs if o is not None), None)
+            if first_occ is not None:
+                oh, ow = int(first_occ.shape[0]), int(first_occ.shape[1])
+                occ_arr = np.zeros((b, 1, oh, ow), dtype=np.float32)
+                for k, o in enumerate(batch_occs):
+                    if o is None:
+                        continue
+                    o_f = (o.astype(np.float32) * (1.0 / 255.0)) if o.dtype == np.uint8 else o.astype(np.float32)
+                    if o_f.shape[0] != oh or o_f.shape[1] != ow:
+                        o_f = cv2.resize(o_f, (ow, oh), interpolation=cv2.INTER_LINEAR)
+                    occ_arr[k, 0] = np.clip(o_f, 0.0, 1.0)
+                occ_hd_b = torch.from_numpy(occ_arr)
+
         try:
             out_cpu = _composite_batch_on_device(
                 gen_chunk=gen_chunk,
@@ -713,6 +750,7 @@ def _composite_preserve_outside_inplace(
                 out_h=out_h,
                 out_w=out_w,
                 device=work_device,
+                occ_hd_b=occ_hd_b,
             )
             if use_cuda:
                 used_cuda = True
@@ -733,12 +771,13 @@ def _composite_preserve_outside_inplace(
                     out_h=out_h,
                     out_w=out_w,
                     device=work_device,
+                    occ_hd_b=occ_hd_b,
                 )
             else:
                 raise
 
         video_bhwc[s:e, :, :, :3].copy_(out_cpu)
-        del out_cpu, alpha_work_b, mask_native_b, msk_chunk_cpu, src_chunk
+        del out_cpu, alpha_work_b, mask_native_b, occ_hd_b, msk_chunk_cpu, src_chunk
 
     if used_cuda:
         model_management.soft_empty_cache()
